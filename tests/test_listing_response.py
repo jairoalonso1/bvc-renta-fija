@@ -40,3 +40,13 @@ def test_listado_api_preserva_codigo_emision_exactamente():
     identifier = "CDTCLPS0V-2025032620270326Qr9.8316"
     df = BVCRentaFija._normalizar_listado_api([{"mnemonic": identifier, "quantity": 1, "volume": 2}])
     assert df.iloc[0]["Identificador_emision"] == identifier
+
+
+def test_preserva_campos_publicos_de_mercado():
+    row = {"mnemonic": "TIDISDVL-2026102120271021P0.0000", "quantity": 9667120526,
+           "volume": 9600811600, "tradeType": "CONTADO", "lastPrice": 99.6,
+           "percentageVariation": "-0.02", "lastYield": None, "pbsVariation": 0}
+    df = BVCRentaFija._normalizar_listado_api([row])
+    assert df.iloc[0]["Último precio"] == 99.6
+    assert df.iloc[0]["Variación porcentual"] == "-0.02"
+    assert df.iloc[0]["Variación pbs"] == 0

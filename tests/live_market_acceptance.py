@@ -35,7 +35,7 @@ def main():
             print(json.dumps(evidence["diagnostico"], ensure_ascii=False, default=str), flush=True)
             ops.to_csv(output / "operaciones.csv", index=False)
             d = evidence["diagnostico"]
-            assert d["estado"] == "ok", d
+            assert d["estado"] in {"ok", "sin_operaciones"}, d
             assert d["emisiones_encontradas"] > 0, d
             assert d["emisiones_encontradas"] == evidence["emisiones_listado"], d
             assert set(ops["Identificador_emision"]).issubset(set(listado["Identificador_emision"])), d
@@ -43,7 +43,17 @@ def main():
             assert not d["consultas_fallidas"] and not d["limitado"], d
             assert d["emisiones_con_datos"] + d["emisiones_sin_datos"] == d["emisiones_consultadas"], d
             assert list(ops.columns) == OP_COLUMNS
-            assert not ops.empty and d["filas"] == len(ops)
+            assert d["filas"] == len(ops)
+            has_activity = any(pd.to_numeric(listado[col], errors="coerce").fillna(0).ne(0).any()
+                               for col in ("Cantidad", "Volúmenes"))
+            if has_activity:
+                assert not ops.empty, "BVC listed trading activity but no operations were extracted"
+            if ops.empty:
+                assert d["estado"] == "sin_operaciones"
+                evidence["resultado"] = "ok"
+                evidence["sesion_sin_operaciones"] = True
+                print("LIVE_BVC_VERIFIED_NO_OPERATIONS", flush=True)
+                return
             assert ops["Fecha"].eq(fecha).all()
             assert ops["Segmento"].eq(segmento).all()
             assert ops["Identificador_emision"].notna().all()

@@ -452,10 +452,13 @@ class BVCRentaFija:
         mapping = {"titleClass": "Clase de título", "issuer": "Emisor",
                    "couponRate": "Tasa facial", "expirationDate": "Fecha de vencimiento",
                    "index": "Indice", "quantity": "Cantidad", "volume": "Volúmenes",
-                   "frequency": "Periodicidad", "tradeType": "Tipo_negociacion"}
+                   "frequency": "Periodicidad", "tradeType": "Tipo_negociacion",
+                   "lastPrice": "Último precio", "percentageVariation": "Variación porcentual",
+                   "lastYield": "Último rendimiento", "pbsVariation": "Variación pbs"}
         columns = ["Nemotécnico", "Emisor", "Clase de título", "Fecha de vencimiento",
                    "Periodicidad", "Tasa facial", "Indice", "Cantidad", "Volúmenes",
-                   "Tipo_negociacion", "Identificador_emision"]
+                   "Tipo_negociacion", "Identificador_emision", "Último precio",
+                   "Variación porcentual", "Último rendimiento", "Variación pbs"]
         normalized = []
         for row in rows:
             if not isinstance(row, dict):
