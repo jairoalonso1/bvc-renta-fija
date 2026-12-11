@@ -1,0 +1,50 @@
+name: BVC full market acceptance
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'bvc_renta_fija/**'
+      - 'tests/**'
+      - '.github/workflows/bvc-market-acceptance.yml'
+      - 'pyproject.toml'
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: Fecha histórica de negociación (YYYY-MM-DD)
+        required: true
+        default: '2026-10-26'
+
+permissions:
+  contents: read
+
+jobs:
+  market:
+    name: Live BVC - ${{ matrix.segmento }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        segmento: [deuda_corporativa, deuda_publica_segmento_publico, deuda_publica_segmento_privado]
+    env:
+      BVC_DATE: ${{ inputs.fecha || '2026-10-26' }}
+      BVC_SEGMENT: ${{ matrix.segmento }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest -q
+      - name: Validate full emission coverage and exact NEMO lookup
+        run: python tests/live_market_acceptance.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bvc-${{ matrix.segmento }}-evidence
+          path: bvc-acceptance/
+          if-no-files-found: warn
