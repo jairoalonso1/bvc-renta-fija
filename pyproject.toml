@@ -28,3 +28,6 @@ Repository = "https://github.com/jairoalonso1/bvc-renta-fija"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["bvc_renta_fija*"]
+
+[tool.setuptools.package-data]
+bvc_renta_fija = ["assets/*.png"]

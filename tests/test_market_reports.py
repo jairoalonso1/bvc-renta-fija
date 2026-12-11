@@ -46,3 +46,15 @@ def test_exact_nemo_scope_and_zero_trades():
     assert len(m['ops'])==3
     empty=o.iloc[:0]; d.update(estado='sin_operaciones',filas=0)
     assert analyze_market(l,empty,fecha='2026-10-26',segmento='deuda_corporativa',diagnostico=d)['cash_count']==0
+
+
+def test_official_brand_lockup_is_packaged(tmp_path):
+    from importlib.resources import files
+    import hashlib, base64, re
+    l,o,d=frames()
+    p=ReportBuilder().operaciones_diarias(l,o,fecha="2026-10-26",segmento="deuda_corporativa",diagnostico=d,output_html=tmp_path/"r.html")
+    h=p.read_text()
+    embedded=base64.b64decode(re.search(r"data:image/png;base64,([A-Za-z0-9+/=]+)",h).group(1))
+    assert embedded == files("bvc_renta_fija").joinpath("assets/lockup_frontera_eficiente.png").read_bytes()
+    assert hashlib.sha256(embedded).hexdigest() == "e42c3d88da039bbd730a4c08fbc8a305e70d37dbd6c62257fb7ed4bac4f8461d"
+    assert "#0B1F3B" in h and "Un producto de Frontera Eficiente" in h

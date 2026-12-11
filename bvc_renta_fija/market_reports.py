@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import date, datetime
 from html import escape
 from pathlib import Path
+from importlib.resources import files
+from base64 import b64encode
 from zoneinfo import ZoneInfo
 import math
 import re
@@ -233,7 +235,11 @@ def _render(m, brand, unidad):
     types="".join(f'<option>{escape(k)}</option>' for k in sorted(set(o["_family"])))
     status="Cobertura técnica verificada" if m["valid"] else "BORRADOR · cobertura no verificada"
     notes=[f'{len(o)} filas de operaciones; {len(m["listing"])} filas de listado. {m["unknown_market"]} operaciones de contado sin clasificación primaria/secundaria inequívoca.', *m["warnings"]]
-    replacements={"BRAND":escape(brand),"DATE":m["date"],"SEGMENT":escape(SEGMENTS[m["segment"]]),"SCOPE":escape(m["nemo"] or "Todas las emisiones"),"STATUS":status,"STATUS_CLASS":"good" if m["valid"] else "warn","UNIT":escape(unidad),"CARDS":cards,"RECON":rec,"INDEX":_bars(m["index"],unidad),"MARKET":_bars(m["market"],unidad),"ISSUER":_bars(m["issuer"],unidad,8),"PRIMARY":_bars(m["primary"],unidad,5),"BUCKET":bucket,"INDEX_MATRIX":index_matrix,"INTRADAY":_bars(m["intraday"],unidad,24,chronological=True),"SESSION":"Intradiario · sujeto a actualización" if m["date"]==_date(None).isoformat() else "Sesión histórica · no equivale a cierre oficial","NOTES":"".join(f"<li>{escape(x)}</li>" for x in notes),"DETAIL":details,"OPTIONS":types,"GENERATED":datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M COT"),"COUNT":str(len(o))}
+    brand_lockup = escape(brand)
+    if brand == "Frontera Eficiente":
+        raw = files("bvc_renta_fija").joinpath("assets/lockup_frontera_eficiente.png").read_bytes()
+        brand_lockup = f'<img class="brand-logo" src="data:image/png;base64,{b64encode(raw).decode("ascii")}" alt="Frontera Eficiente — Inteligencia Financiera en Acción">'
+    replacements={"BRAND_LOCKUP":brand_lockup,"BRAND":escape(brand),"DATE":m["date"],"SEGMENT":escape(SEGMENTS[m["segment"]]),"SCOPE":escape(m["nemo"] or "Todas las emisiones"),"STATUS":status,"STATUS_CLASS":"good" if m["valid"] else "warn","UNIT":escape(unidad),"CARDS":cards,"RECON":rec,"INDEX":_bars(m["index"],unidad),"MARKET":_bars(m["market"],unidad),"ISSUER":_bars(m["issuer"],unidad,8),"PRIMARY":_bars(m["primary"],unidad,5),"BUCKET":bucket,"INDEX_MATRIX":index_matrix,"INTRADAY":_bars(m["intraday"],unidad,24,chronological=True),"SESSION":"Intradiario · sujeto a actualización" if m["date"]==_date(None).isoformat() else "Sesión histórica · no equivale a cierre oficial","NOTES":"".join(f"<li>{escape(x)}</li>" for x in notes),"DETAIL":details,"OPTIONS":types,"GENERATED":datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M COT"),"COUNT":str(len(o))}
     return re.sub(r"@@([A-Z_]+)@@",lambda x: replacements[x.group(1)],TEMPLATE)
 
 

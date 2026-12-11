@@ -67,3 +67,7 @@ bvc_renta_fija/
 - Informe Deuda Privada Davivienda 10.12.2026, p. 1: KPIs y matrices por índice, mercado, vencimientos, sector/rating y captación; pp. 2–5: detalle primario/secundario, tasas/márgenes y spreads; pp. 4–5: PIP/Precia y notas metodológicas.
 - Estadísticas de Cierres TES, pp. 1–3: TCO/COP/UVR; p. 4: MT vs SEN; p. 5: externos USD/EUR. Referencias de requisitos, no fuente numérica del HTML ni reproducción de identidad visual.
 - Datos del prototipo: evidencia de GitHub Actions run 48781915267, artifact 16522129629 (deuda corporativa, 2026-10-26), commit fe34259652fbcb43ec51e182e1b024bf8dbd2a28.
+
+
+### Identidad corporativa
+Manual H1-BRD-005 v2.1 (2026-11-23). Lockup corporativo original de Frontera Eficiente del kit oficial, sin redibujo. Azul Noche #0B1F3B, Cobalto #1D63ED, Esmeralda #0FA968, neutros pizarra y Fondo Hielo #F8FAFC. Encabezado institucional, tipografías Plus Jakarta Sans / Inter / JetBrains Mono (alternativas locales si no están instaladas), impresión A4 horizontal. No se inventa una submarca ni se distribuyen tipografías. El activo gráfico queda incluido en el wheel y se embebe como data URI para uso offline.
