@@ -11,6 +11,7 @@ Soporta:
 from __future__ import annotations
 
 import io
+from collections import Counter
 import logging
 import re
 import unicodedata
@@ -423,64 +424,122 @@ class BVCRentaFija:
         finally:
             page.close()
 
-    def _get_identificadores_emision(self, fecha: FechaLike, segmento: Segmento) -> list[str]:
-        """Obtiene los identificadores completos de emisión desde la respuesta JSON de BVC.
-
-        El listado HTML muestra solo el nemotécnico corto y puede mezclar varias
-        emisiones del mismo instrumento. La respuesta lvl-2 contiene `mnemonic`
-        con el identificador exacto que requiere la ficha intradía.
-        """
-        target = _parse_fecha(fecha)
+    @staticmethod
+    def _listing_query_matches(url: str, target: date, segmento: Segmento) -> bool:
+        """Verify the actual request, not just the selected tab or date control."""
+        parsed = urlparse(url)
+        if parsed.hostname != "rest.bvc.com.co" or parsed.path.rstrip("/") != "/market-information/rf/lvl-2":
+            return False
+        params = parse_qs(parsed.query)
+        key = "marketdatarfpriv" if segmento == "deuda_corporativa" else "marketdatarfpub"
+        scoped = {k.casefold(): values for k, values in params.items() if key in k.casefold()}
+        if not scoped:
+            return False
+        if not any(str(v).startswith(target.isoformat()) for k, values in scoped.items()
+                   if "date" in k for v in values):
+            return False
         if segmento != "deuda_corporativa":
-            # Public debt uses the listing symbol; do not fabricate issuance suffixes.
-            listing = self._get(segmento, fecha=target)
-            if listing.empty:
-                return []
-            col = self._col_nemotecnico(listing)
-            if col is None:
-                raise BVCListingExtractionError("Listado sin nemotécnico")
-            return list(dict.fromkeys(listing[col].dropna().astype(str).str.strip().str.upper()))
-        self._start()
-        assert self._browser is not None
-        page = self._context.new_page()
-        responses: list[list[dict]] = []
+            expected = "A2A" if segmento == "deuda_publica_segmento_publico" else "D2D"
+            if not any(str(v).upper() == expected for k, values in scoped.items()
+                       if "segment" in k for v in values):
+                return False
+        return True
 
+    def _read_listing(self, segmento: Segmento, fecha: Optional[date]) -> tuple[pd.DataFrame, list[str]]:
+        """Wait for the source response and reconcile the visible listing to it."""
+        self._start()
+        page = self._context.new_page()
+        received = []
         def capture(response):
-            if "market-information/rf/lvl-2?" not in response.url or target.isoformat() not in response.url or not response.ok:
+            parsed = urlparse(response.url)
+            if parsed.hostname != "rest.bvc.com.co" or parsed.path.rstrip("/") != "/market-information/rf/lvl-2":
                 return
             try:
-                payload = response.json()
-                rows = payload.get("data", {}).get("tab")
-                if isinstance(rows, list) and all(isinstance(row, dict) and "mnemonic" in row for row in rows):
-                    responses.append(rows)
+                body = response.json() if response.ok else None
+                data = body.get("data") if isinstance(body, dict) else None
+                rows = data.get("tab") if isinstance(data, dict) else None
+                received.append((response.url, response.status, rows))
             except Exception:
-                return
+                received.append((response.url, response.status, None))
 
         page.on("response", capture)
         try:
             page.set_default_timeout(self.timeout)
-            page.goto("https://www.bvc.com.co/mercado-local-en-linea?tab=renta-fija_deuda-corporativa", wait_until="domcontentloaded")
-            page.wait_for_timeout(1800)
+            page.goto(BASE_URL, wait_until="domcontentloaded")
             self._seleccionar_segmento(page, segmento)
-            self._seleccionar_fecha(page, target)
-            page.wait_for_timeout(1800)
-            if not responses:
-                raise RuntimeError(f"BVC no devolvió el listado JSON de emisiones para {target.isoformat()}")
-            # La última respuesta corresponde al estado final tras aplicar la fecha.
-            rows = responses[-1]
-            ids = []
-            seen = set()
+            if fecha is not None:
+                self._seleccionar_fecha(page, fecha)
+                target = fecha
+            else:
+                selector = page.locator('input[name="date"][type="date"]').first
+                if not selector.count():
+                    raise BVCDateSelectionError("BVC no confirmó la fecha del listado")
+                target = _parse_fecha(selector.input_value())
+
+            # Do not mistake the previous session's loading/empty placeholder for
+            # the requested date. The matching API response must be available.
+            matches = []
+            for _ in range(max(1, self.timeout // 250)):
+                matches = [(status, rows) for url, status, rows in received
+                           if self._listing_query_matches(url, target, segmento)]
+                if matches and isinstance(matches[-1][1], list):
+                    break
+                page.wait_for_timeout(250)
+            else:
+                # Expose only filter names/values, never authentication headers.
+                observed = [{"filters": {k: v for k, v in parse_qs(urlparse(url).query).items()
+                                         if "filters[" in k and ("date" in k.casefold() or "segment" in k.casefold())},
+                             "status": status, "rows": len(rows) if isinstance(rows, list) else None,
+                             "fields": sorted(rows[0]) if isinstance(rows, list) and rows and isinstance(rows[0], dict) else []}
+                            for url, status, rows in received[-8:]]
+                raise BVCListingExtractionError(
+                    f"BVC no confirmó la respuesta de listado para {segmento} {target}; respuestas={observed}"
+                )
+            status, rows = matches[-1]
+            if not rows:
+                logger.info("Listado BVC verificado sin movimientos: %s %s", segmento, target)
+                return pd.DataFrame(), []
+            identifiers = []
             for row in rows:
-                value = row.get("mnemonic")
-                if not isinstance(value, str) or not value.strip():
-                    continue
-                value = value.strip()
-                if value.upper() not in seen:
-                    ids.append(value)
-                    seen.add(value.upper())
-            return ids
+                if not isinstance(row, dict):
+                    raise BVCListingExtractionError("Registro inválido en listado JSON BVC")
+                ident = row.get("mnemonic") or row.get("symbol")
+                if not isinstance(ident, str) or not ident.strip():
+                    raise BVCListingExtractionError(f"Listado JSON sin identificador; campos={sorted(row)}")
+                identifiers.append(ident.strip().upper())
+
+            # BVC's HTML lists short NEMOs while its JSON can contain full
+            # emission identifiers. Reconcile multiplicity, not only unique names.
+            def short(ident):
+                return str(ident).strip().upper().split("-", 1)[0]
+            expected = Counter(short(ident) for ident in identifiers)
+            last_counts = {}
+            for _ in range(max(1, self.timeout // 500)):
+                try:
+                    tables = pd.read_html(io.StringIO(page.content()))
+                except ValueError:
+                    tables = []
+                for table in tables:
+                    clean = self._limpiar(table)
+                    col = self._col_nemotecnico(clean)
+                    if col is None:
+                        continue
+                    actual = Counter(short(value) for value in clean[col].dropna())
+                    last_counts = {"filas_html": len(clean), "filas_api": len(rows),
+                                   "nemotecnicos_html": len(actual), "nemotecnicos_api": len(expected)}
+                    if actual == expected:
+                        return clean, list(dict.fromkeys(identifiers))
+                page.wait_for_timeout(500)
+            raise BVCListingExtractionError(
+                f"El listado HTML no concuerda con el JSON verificado de BVC: {last_counts}"
+            )
         finally:
             page.close()
+
+    def _get_identificadores_emision(self, fecha: FechaLike, segmento: Segmento) -> list[str]:
+        """Return the source emission identifiers for the verified date and segment."""
+        _, identifiers = self._read_listing(segmento, _parse_fecha(fecha))
+        return identifiers
 
     def get_operaciones_dia(self, fecha: Optional[FechaLike] = None, segmento: Optional[Segmento] = "deuda_corporativa", max_titulos: Optional[int] = None, *, nemotecnico: Optional[str] = None) -> pd.DataFrame:
         """Consolida operaciones intradía y deja diagnóstico de las consultas.
@@ -666,7 +725,7 @@ class BVCRentaFija:
         if fecha is None or fecha >= _hoy_bvc():
             return None  # Never freeze the live trading session.
         key = fecha.isoformat()
-        return self.cache_dir / f"v2_{segmento}_{key}.parquet"
+        return self.cache_dir / f"v3_{segmento}_{key}.parquet"
 
     def _save_cache(self, path: Path, df: pd.DataFrame) -> None:
         """Escritura atómica de parquet (tmp + rename) para evitar archivos de 0 bytes."""
@@ -730,45 +789,15 @@ class BVCRentaFija:
                 return pd.read_parquet(path)
             except Exception as exc:
                 logger.warning("Cache inválido %s: %s", path.name, exc)
-        self._start()
-        assert self._browser is not None
-        page = self._context.new_page()
         try:
-            page.set_default_timeout(self.timeout)
-            page.goto(BASE_URL, wait_until="domcontentloaded")
-            page.wait_for_timeout(2000)
-            self._seleccionar_segmento(page, segmento)
-            if fecha is not None:
-                self._seleccionar_fecha(page, fecha)
-            page.wait_for_function("() => document.querySelector('table') || /no hay cifras|no hay movimientos|no tenemos movimientos/i.test(document.body.innerText)", timeout=12_000)
-            page.wait_for_timeout(1200)
-            html = page.content()
-            if not page.locator("table").count() and _no_movimientos(page.locator("body").inner_text()):
-                return pd.DataFrame()
-            dfs = pd.read_html(io.StringIO(html))
-            if not dfs:
-                raise BVCListingExtractionError("BVC no devolvió tablas verificables")
-            df = None
-            for candidate in dfs:
-                cols = [str(c).lower() for c in candidate.columns]
-                if any("nemot" in c for c in cols):
-                    df = candidate
-                    break
-            if df is None:
-                if _no_movimientos(page.locator("body").inner_text()):
-                    return pd.DataFrame()
-                raise BVCListingExtractionError("BVC no devolvió una tabla con nemotécnico")
-            df = self._limpiar(df)
+            df, _ = self._read_listing(segmento, fecha)
             if path and not df.empty:
                 self._save_cache(path, df)
             return df
-        except (BVCDateSelectionError, BVCSegmentSelectionError):
-            # Never return silently when the requested date or segment was not selected.
+        except (BVCDateSelectionError, BVCSegmentSelectionError, BVCListingExtractionError):
             raise
         except Exception as exc:
             raise BVCListingExtractionError(f"No se pudo verificar el listado {segmento} fecha={fecha}: {exc}") from exc
-        finally:
-            page.close()
 
     def _seleccionar_fecha(self, page: Page, target: date) -> None:
         """Selecciona y verifica una fecha en el date-picker de BVC.
@@ -806,20 +835,6 @@ class BVCRentaFija:
         year_input = page.locator(year_selector).first
         month_input = page.locator(month_selector).first
         day_input = page.locator(day_selector).first
-        if year_input.count() and month_input.count() and day_input.count():
-            year_input.fill(str(target.year))
-            month_input.fill(f"{target.month:02d}")
-            day_input.fill(f"{target.day:02d}")
-            day_input.press("Tab")
-            page.wait_for_timeout(500)
-            if date_input.count() and date_input.input_value() == target.isoformat():
-                return
-            actual_value = date_input.input_value() if date_input.count() else None
-            raise BVCDateSelectionError(
-                f"BVC no confirmó la fecha {target.isoformat()} tras editar año/mes/día; "
-                f"valor actual={actual_value!r}; URL={page.url!r}"
-            )
-
         calendar_selectors = [
             "button.react-date-picker__calendar-button",
             "button[class*='calendar-button']",
@@ -833,6 +848,19 @@ class BVCRentaFija:
                 calendar_button = candidate
                 break
         if calendar_button is None:
+            if year_input.count() and month_input.count() and day_input.count():
+                year_input.fill(str(target.year))
+                month_input.fill(f"{target.month:02d}")
+                day_input.fill(f"{target.day:02d}")
+                day_input.press("Tab")
+                page.wait_for_timeout(500)
+                if date_input.count() and date_input.input_value() == target.isoformat():
+                    return
+                actual_value = date_input.input_value() if date_input.count() else None
+                raise BVCDateSelectionError(
+                    f"BVC no confirmó la fecha {target.isoformat()} tras editar año/mes/día; "
+                    f"valor actual={actual_value!r}; URL={page.url!r}"
+                )
             title = page.title()
             excerpt = re.sub(r"\s+", " ", page.locator("body").inner_text() if page.locator("body").count() else "")[:300]
             raise BVCDateSelectionError(
@@ -876,3 +904,5 @@ class BVCRentaFija:
             raise BVCDateSelectionError(f"La BVC no ofrece un día seleccionable para {target.isoformat()}")
         tile.click()
         page.wait_for_timeout(300)
+        if not date_input.count() or date_input.input_value() != target.isoformat():
+            raise BVCDateSelectionError(f"BVC no confirmó la fecha seleccionada {target.isoformat()}")
