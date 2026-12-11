@@ -466,6 +466,7 @@ class BVCRentaFija:
         try:
             page.set_default_timeout(self.timeout)
             page.goto(BASE_URL, wait_until="domcontentloaded")
+            page.get_by_text(SEGMENTO_LABELS[segmento], exact=True).first.wait_for(state="visible", timeout=self.timeout)
             self._seleccionar_segmento(page, segmento)
             if fecha is not None:
                 self._seleccionar_fecha(page, fecha)
