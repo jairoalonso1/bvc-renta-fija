@@ -20,6 +20,9 @@ class FakeLocator:
     def count(self):
         return self._count
 
+    def get_attribute(self, name):
+        return ("true" if self.clicked else "false") if name == "aria-selected" else None
+
     def click(self, timeout=None):
         if self.click_error:
             raise self.click_error
@@ -64,7 +67,7 @@ def test_segment_selection_uses_exact_label_and_clicks_requested_tab():
     assert page.requested_label == "Deuda pública segmento público"
     assert page.exact is True
     assert locator.clicked is True
-    assert page.waited == [1500]
+    assert page.waited == [1200]
 
 
 def test_missing_segment_tab_fails_closed():
