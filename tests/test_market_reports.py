@@ -71,6 +71,7 @@ def test_colombian_number_format_and_csv_raw_values(tmp_path):
     assert _raw(float("nan")) == "—"
     l,o,d=frames()
     o.loc[0,"Cantidad"]=1250000000
+    o["Volúmenes"] = o["Volúmenes"].astype(float)
     o.loc[0,"Volúmenes"]=1250000000.5
     o.loc[0,"Tasa"]=13.1234
     path=ReportBuilder().operaciones_diarias(l,o,fecha="2026-10-26",segmento="deuda_corporativa",diagnostico=d,output_html=tmp_path/"r.html")
