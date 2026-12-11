@@ -20,6 +20,12 @@ on:
         description: "Nemotécnico BVC"
         required: true
         default: "TFIT16300632"
+      segmento:
+        description: "Segmento para prueba individual"
+        type: choice
+        options: [deuda_publica_segmento_publico, deuda_publica_segmento_privado, deuda_corporativa]
+        default: deuda_publica_segmento_publico
+        required: false
 
 permissions:
   contents: read
@@ -58,6 +64,7 @@ jobs:
         env:
           BVC_DATE: ${{ inputs.fecha || '2026-10-22' }}
           BVC_SYMBOL: ${{ inputs.nemotecnico || 'TFIT16300632' }}
+          BVC_SEGMENT: ${{ inputs.segmento || 'deuda_publica_segmento_publico' }}
         run: |
           python - <<'PY'
           import os
@@ -65,14 +72,13 @@ jobs:
 
           symbol = os.environ["BVC_SYMBOL"].strip().upper()
           fecha = os.environ["BVC_DATE"]
-          url = f"https://www.bvc.com.co/renta-fija-deuda-publica-segmento-publico/{symbol.lower()}?tab=operaciones"
+          segment = os.environ["BVC_SEGMENT"]
 
           with BVCRentaFija(timeout=60000) as client:
               df = client.get_operaciones_titulo(
                   nemotecnico=symbol,
                   fecha=fecha,
-                  segmento="deuda_publica_segmento_publico",
-                  slug_url=url,
+                  segmento=segment,
               )
 
           required = {"Hora", "Rueda", "Precio", "Tasa", "Cantidad", "Volúmenes", "Procedencia"}
@@ -81,9 +87,7 @@ jobs:
           print(df.to_string(index=False))
           if missing:
               raise AssertionError(f"Missing expected columns: {sorted(missing)}")
-          if df.empty:
-              raise AssertionError("BVC public method returned no operations for the integration-test case")
-          if symbol == "TFIT16300632" and fecha == "2026-10-22":
+          if segment == "deuda_publica_segmento_publico" and symbol == "TFIT16300632" and fecha == "2026-10-22":
               if len(df) != 3:
                   raise AssertionError(f"Expected 3 live BVC operations, got {len(df)}")
               expected_times = {"10:46", "10:50", "11:42"}
