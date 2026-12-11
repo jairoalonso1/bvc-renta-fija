@@ -11,7 +11,6 @@ Soporta:
 from __future__ import annotations
 
 import io
-from collections import Counter
 import logging
 import re
 import unicodedata
@@ -312,8 +311,8 @@ class BVCRentaFija:
         labels = {"contado": "Contado", "simultaneo": "Simultaneo",
                   "simultaneas": "Simultaneas", "repo": "Repo", "ttv": "TTV"}
         normalized = []
-        identifier = str(nemotecnico).strip().upper()
-        display_symbol = identifier.split("-", 1)[0]
+        identifier = str(nemotecnico).strip()
+        display_symbol = identifier.split("-", 1)[0].upper()
         fields = {"time", "board", "price", "rate", "quantity", "volume", "origin"}
         for key in list(labels) + [key for key in tab if key not in labels]:
             if key not in tab:
@@ -351,11 +350,13 @@ class BVCRentaFija:
         que genera el propio frontend para evitar codificar credenciales.
         """
         target = _parse_fecha(fecha) if fecha is not None else _hoy_bvc()
-        symbol = str(nemotecnico).strip().upper()
+        symbol = str(nemotecnico).strip()
+        if '-' not in symbol:
+            symbol = symbol.upper()
         outcols = OP_COLUMNS
         if segmento not in SEGMENTO_LABELS:
             raise ValueError(f"Segmento inválido: {segmento}")
-        if not symbol or not re.fullmatch(r"[A-Z0-9._-]+", symbol):
+        if not symbol or not re.fullmatch(r"[A-Za-z0-9._+-]+", symbol):
             raise ValueError("Identificador de emisión inválido")
         if segmento == "deuda_publica_segmento_publico":
             filter_key, segment_filter = "marketDataRfPub", "&filters[marketDataRfPub][segment]=A2A"
@@ -445,8 +446,39 @@ class BVCRentaFija:
                 return False
         return True
 
+    @staticmethod
+    def _normalizar_listado_api(rows: list[dict]) -> pd.DataFrame:
+        """Normalize the verified lvl-2 response without dropping trade categories."""
+        mapping = {"titleClass": "Clase de título", "issuer": "Emisor",
+                   "couponRate": "Tasa facial", "expirationDate": "Fecha de vencimiento",
+                   "index": "Indice", "quantity": "Cantidad", "volume": "Volúmenes",
+                   "frequency": "Periodicidad", "tradeType": "Tipo_negociacion"}
+        columns = ["Nemotécnico", "Emisor", "Clase de título", "Fecha de vencimiento",
+                   "Periodicidad", "Tasa facial", "Indice", "Cantidad", "Volúmenes",
+                   "Tipo_negociacion", "Identificador_emision"]
+        normalized = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise BVCListingExtractionError("Registro inválido en listado JSON BVC")
+            ident = row.get("mnemonic") or row.get("symbol")
+            if not isinstance(ident, str) or not ident.strip():
+                raise BVCListingExtractionError(f"Listado JSON sin identificador; campos={sorted(row)}")
+            if not {"quantity", "volume"}.issubset(row):
+                raise BVCListingExtractionError(f"Listado JSON sin cantidad/volumen; campos={sorted(row)}")
+            entry = {target: row.get(key) for key, target in mapping.items()}
+            ident = ident.strip()
+            entry["Nemotécnico"] = ident.split("-", 1)[0].upper()
+            entry["Identificador_emision"] = ident
+            expiration = entry["Fecha de vencimiento"]
+            if isinstance(expiration, str):
+                entry["Fecha de vencimiento"] = expiration[:10].replace("-", "/")
+            normalized.append(entry)
+        result = pd.DataFrame(normalized, columns=columns)
+        result.attrs["fuente"] = "BVC lvl-2"
+        return result
+
     def _read_listing(self, segmento: Segmento, fecha: Optional[date]) -> tuple[pd.DataFrame, list[str]]:
-        """Wait for the source response and reconcile the visible listing to it."""
+        """Use the complete verified JSON listing rather than the rendered table subset."""
         self._start()
         page = self._context.new_page()
         received = []
@@ -500,41 +532,12 @@ class BVCRentaFija:
             if not rows:
                 logger.info("Listado BVC verificado sin movimientos: %s %s", segmento, target)
                 return pd.DataFrame(), []
-            logger.warning("BVC listing schema: %s rows; sample=%r", len(rows), rows[:2])
-            identifiers = []
-            for row in rows:
-                if not isinstance(row, dict):
-                    raise BVCListingExtractionError("Registro inválido en listado JSON BVC")
-                ident = row.get("mnemonic") or row.get("symbol")
-                if not isinstance(ident, str) or not ident.strip():
-                    raise BVCListingExtractionError(f"Listado JSON sin identificador; campos={sorted(row)}")
-                identifiers.append(ident.strip().upper())
-
-            # BVC's HTML lists short NEMOs while its JSON can contain full
-            # emission identifiers. Reconcile multiplicity, not only unique names.
-            def short(ident):
-                return str(ident).strip().upper().split("-", 1)[0]
-            expected = Counter(short(ident) for ident in identifiers)
-            last_counts = {}
-            for _ in range(max(1, self.timeout // 500)):
-                try:
-                    tables = pd.read_html(io.StringIO(page.content()))
-                except ValueError:
-                    tables = []
-                for table in tables:
-                    clean = self._limpiar(table)
-                    col = self._col_nemotecnico(clean)
-                    if col is None:
-                        continue
-                    actual = Counter(short(value) for value in clean[col].dropna())
-                    last_counts = {"filas_html": len(clean), "filas_api": len(rows),
-                                   "nemotecnicos_html": len(actual), "nemotecnicos_api": len(expected)}
-                    if actual == expected:
-                        return clean, list(dict.fromkeys(identifiers))
-                page.wait_for_timeout(500)
-            raise BVCListingExtractionError(
-                f"El listado HTML no concuerda con el JSON verificado de BVC: {last_counts}"
-            )
+            listing = self._normalizar_listado_api(rows)
+            identifiers = list(dict.fromkeys(listing["Identificador_emision"].tolist()))
+            logger.info("Listado JSON BVC: %d filas, %d emisiones, categorías=%s",
+                        len(listing), len(identifiers),
+                        listing["Tipo_negociacion"].value_counts(dropna=False).to_dict())
+            return listing, identifiers
         finally:
             page.close()
 
@@ -575,10 +578,10 @@ class BVCRentaFija:
 
         try:
             identifiers = self._get_identificadores_emision(target, seg)
-            identifiers = list(dict.fromkeys(str(i).strip().upper() for i in identifiers if str(i).strip()))
+            identifiers = list(dict.fromkeys(str(i).strip() for i in identifiers if str(i).strip()))
             if nemotecnico is not None:
                 symbol = nemotecnico.strip().upper()
-                identifiers = [i for i in identifiers if i == symbol or i.split("-", 1)[0] == symbol]
+                identifiers = [i for i in identifiers if i.upper() == symbol or i.split("-", 1)[0].upper() == symbol]
         except Exception as exc:
             diagnostics["estado"] = "error_listado"
             diagnostics["error"] = str(exc)[:1000]
@@ -727,7 +730,7 @@ class BVCRentaFija:
         if fecha is None or fecha >= _hoy_bvc():
             return None  # Never freeze the live trading session.
         key = fecha.isoformat()
-        return self.cache_dir / f"v3_{segmento}_{key}.parquet"
+        return self.cache_dir / f"v4_{segmento}_{key}.parquet"
 
     def _save_cache(self, path: Path, df: pd.DataFrame) -> None:
         """Escritura atómica de parquet (tmp + rename) para evitar archivos de 0 bytes."""

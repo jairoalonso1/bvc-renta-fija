@@ -317,6 +317,8 @@ def _detalle_rows_json(df: pd.DataFrame) -> list:
     for _, r in det.iterrows():
         rows.append({
             "nemotecnico": _txt(r.get(col_n)),
+            "identificador": _txt(r.get("Identificador_emision")),
+            "tipo_negociacion": _txt(r.get("Tipo_negociacion")),
             "emisor": _txt(r.get(col_e)),
             "familia": _txt(r.get("Familia")),
             "vencimiento": _txt(r.get(col_v)),
@@ -725,7 +727,7 @@ footer {{ margin-top: 2rem; color: var(--muted); font-size: 0.8rem; text-align: 
         <table>
           <thead>
             <tr>
-              <th>Nemotécnico</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
+              <th>Nemotécnico</th><th>Emisión</th><th>Tipo negociación BVC</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
               <th>Bucket</th><th>Índice</th><th>Tipo tasa</th><th>Tasa facial</th><th>Cantidad</th><th>Volumen</th>
             </tr>
           </thead>
@@ -796,8 +798,8 @@ function renderListado() {{
   const start = pageL * PAGE;
   const slice = DETALLE.slice(start, start + PAGE);
   document.getElementById('tbodyListado').innerHTML = slice.map(r =>
-    '<tr>'+[r.nemotecnico,r.emisor,r.familia,r.vencimiento,r.bucket,r.indice,r.tipo_tasa,r.tasa,r.cantidad,r.volumen].map(td).join('')+'</tr>'
-  ).join('') || '<tr><td colspan="10">Sin datos</td></tr>';
+    '<tr>'+[r.nemotecnico,r.identificador,r.tipo_negociacion,r.emisor,r.familia,r.vencimiento,r.bucket,r.indice,r.tipo_tasa,r.tasa,r.cantidad,r.volumen].map(td).join('')+'</tr>'
+  ).join('') || '<tr><td colspan="12">Sin datos</td></tr>';
   const total = DETALLE.length;
   document.getElementById('infoListado').textContent = total ? 'Filas '+(start+1)+'–'+Math.min(start+PAGE,total)+' de '+total : 'Sin datos';
   document.getElementById('prevListado').disabled = pageL <= 0;
@@ -1001,7 +1003,7 @@ footer {{ text-align:center; color:var(--muted); font-size:0.8rem; margin-top:1.
     <h2>Listado completo (paginado cada 25)</h2>
     <table>
       <thead><tr>
-        <th>Nemotécnico</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
+        <th>Nemotécnico</th><th>Emisión</th><th>Tipo negociación BVC</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
         <th>Bucket</th><th>Índice</th><th>Tipo tasa</th><th>Tasa facial</th><th>Cantidad</th><th>Volumen</th>
       </tr></thead>
       <tbody id="tbodyListado"></tbody>
@@ -1139,8 +1141,8 @@ function renderListado() {{
   const start = pageL * PAGE;
   const slice = DETALLE.slice(start, start + PAGE);
   document.getElementById('tbodyListado').innerHTML = slice.map(r =>
-    '<tr>'+[r.nemotecnico,r.emisor,r.familia,r.vencimiento,r.bucket,r.indice,r.tipo_tasa,r.tasa,r.cantidad,r.volumen].map(td).join('')+'</tr>'
-  ).join('') || '<tr><td colspan="10">Sin datos</td></tr>';
+    '<tr>'+[r.nemotecnico,r.identificador,r.tipo_negociacion,r.emisor,r.familia,r.vencimiento,r.bucket,r.indice,r.tipo_tasa,r.tasa,r.cantidad,r.volumen].map(td).join('')+'</tr>'
+  ).join('') || '<tr><td colspan="12">Sin datos</td></tr>';
   const total = DETALLE.length;
   document.getElementById('infoListado').textContent = total ? 'Filas '+(start+1)+'–'+Math.min(start+PAGE,total)+' de '+total : 'Sin datos';
   document.getElementById('prevListado').disabled = pageL <= 0;

@@ -23,6 +23,9 @@ def main():
             evidence["filas_listado"] = len(listado)
             assert not listado.empty, "Historical trading case returned an empty listing"
             listado.to_csv(output / "listado.csv", index=False)
+            evidence["emisiones_listado"] = int(listado["Identificador_emision"].nunique())
+            evidence["tipos_negociacion"] = listado["Tipo_negociacion"].fillna("Sin clasificar").value_counts().to_dict()
+            print(json.dumps(evidence, ensure_ascii=False, default=str), flush=True)
             print("Filas listado:", len(listado), flush=True)
             print("Consultando todas las emisiones, sin límite", flush=True)
             try:
@@ -34,6 +37,8 @@ def main():
             d = evidence["diagnostico"]
             assert d["estado"] == "ok", d
             assert d["emisiones_encontradas"] > 0, d
+            assert d["emisiones_encontradas"] == evidence["emisiones_listado"], d
+            assert set(ops["Identificador_emision"]).issubset(set(listado["Identificador_emision"])), d
             assert d["emisiones_encontradas"] == d["emisiones_planificadas"] == d["emisiones_consultadas"], d
             assert not d["consultas_fallidas"] and not d["limitado"], d
             assert d["emisiones_con_datos"] + d["emisiones_sin_datos"] == d["emisiones_consultadas"], d

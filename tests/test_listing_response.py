@@ -19,3 +19,24 @@ def test_listing_response_must_match_exact_date_and_segment():
     assert not match(listing_url("marketDataRfPriv", "2026-10-26"), day, "deuda_publica_segmento_publico")
     assert match(listing_url("marketDataRfPub", "2026-10-26", "A2A"), day, "deuda_publica_segmento_publico")
     assert not match(listing_url("marketDataRfPub", "2026-10-26", "D2D"), day, "deuda_publica_segmento_publico")
+
+
+def test_normaliza_listado_api_preserva_emision_y_tipo_negociacion():
+    row = {"titleClass": "CERT DEPOSITO TERMINO BANCARIO", "issuer": "BANCO BANCOLOMBIA",
+           "couponRate": "9.097", "mnemonic": "CDTBCBS0V-2026090720261217P9.0970",
+           "expirationDate": "2026-12-17T05:00:00.000Z", "index": "FS",
+           "quantity": 40000000, "volume": 40292400, "frequency": "P",
+           "tradeType": "CONTADO SECUNDARIO"}
+    df = BVCRentaFija._normalizar_listado_api([row, {**row, "tradeType": "OTRO"}])
+    assert len(df) == 2
+    assert df["Identificador_emision"].nunique() == 1
+    assert df.iloc[0]["Nemotécnico"] == "CDTBCBS0V"
+    assert df.iloc[0]["Fecha de vencimiento"] == "2026/12/17"
+    assert df.iloc[0]["Volúmenes"] == 40292400
+    assert df.iloc[1]["Tipo_negociacion"] == "OTRO"
+
+
+def test_listado_api_preserva_codigo_emision_exactamente():
+    identifier = "CDTCLPS0V-2025032620270326Qr9.8316"
+    df = BVCRentaFija._normalizar_listado_api([{"mnemonic": identifier, "quantity": 1, "volume": 2}])
+    assert df.iloc[0]["Identificador_emision"] == identifier
