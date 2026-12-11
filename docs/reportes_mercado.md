@@ -85,3 +85,7 @@ with BVCRentaFija() as bvc:
 ~~~
 
 El mismo módulo expone calcular_curvas_tes(listado, operaciones, fecha=..., diagnostico=...) para obtener un DataFrame reutilizable con las tasas, plazos, volúmenes, número de operaciones y estado de calidad por emisión. La ausencia de fecha en la función de reporte usa el día actual de Bogotá.
+
+
+### Formato numérico (0.3.8)
+La cinta de operaciones usa separador de miles punto y decimal coma, sin redondear la precisión original. La exportación CSV conserva números sin agrupadores de miles y con coma decimal (delimitador punto y coma); los valores ausentes se exportan vacíos. Las tasas y montos no se modifican en el motor de cálculos.
