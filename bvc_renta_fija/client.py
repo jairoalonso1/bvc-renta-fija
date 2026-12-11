@@ -342,6 +342,24 @@ class BVCRentaFija:
                 })
         return pd.DataFrame(normalized, columns=OP_COLUMNS)
 
+    @staticmethod
+    def _consulta_privada_frontend(url: str, target: date, symbol: str) -> str:
+        """Reutiliza los filtros reales D2D del frontend; no deduce operaciones de otro segmento."""
+        parsed = urlparse(url)
+        if parsed.hostname != "rest.bvc.com.co" or parsed.path.rstrip("/") != "/market-information/rf/lvl-3/operation":
+            raise BVCOperationsExtractionError("URL de operaciones D2D no verificable")
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        scoped = {k: v for k, v in params.items() if "marketdatarfpub" in k.casefold()}
+        segments = [v for k, v in scoped.items() if "segment" in k.casefold()]
+        dates = [k for k in scoped if "date" in k.casefold()]
+        symbols = [k for k in scoped if "symbol" in k.casefold() or "mnemonic" in k.casefold()]
+        if segments != [["D2D"]] or len(dates) != 1 or len(symbols) != 1:
+            raise BVCOperationsExtractionError(f"Frontend D2D sin filtros explícitos verificables: {sorted(scoped)}; segmento={segments}")
+        if len(params[symbols[0]]) != 1 or params[symbols[0]][0].casefold() != symbol.casefold():
+            raise BVCOperationsExtractionError("Frontend D2D solicitó un identificador diferente")
+        params[dates[0]] = [target.isoformat()]
+        return urlencode(params, doseq=True)
+
     def get_operaciones_titulo(self, nemotecnico: str, fecha: Optional[FechaLike] = None, segmento: Optional[Segmento] = "deuda_corporativa", slug_url: Optional[str] = None) -> pd.DataFrame:
         """Consulta la API de operaciones BVC usando el mismo handshake del sitio oficial.
 
@@ -375,6 +393,7 @@ class BVCRentaFija:
                 headers = request.headers
                 if headers.get("k"):
                     captured["k"] = headers["k"]
+                    captured["url"] = request.url
 
         page.on("request", capture_api_headers)
         try:
@@ -398,8 +417,13 @@ class BVCRentaFija:
                     f"capturar el encabezado k. URL={page.url!r}; título={page.title()!r}"
                 )
 
-            query = urlencode({f"filters[{filter_key}][tradeDate]": target.isoformat(),
-                               f"filters[{filter_key}][symbol]": symbol}) + segment_filter
+            if segmento == "deuda_publica_segmento_privado":
+                # D2D debe usar los filtros del frontend real; un HTTP 417 no es una tabla vacía.
+                query = self._consulta_privada_frontend(captured.get("url", ""), target, symbol)
+                logger.info("Filtros D2D verificados: %s", sorted(parse_qs(query)))
+            else:
+                query = urlencode({f"filters[{filter_key}][tradeDate]": target.isoformat(),
+                                   f"filters[{filter_key}][symbol]": symbol}) + segment_filter
             result = page.evaluate(
                 """async ({query, k}) => {
                     const handshakeUrl = '/api/handshake?ts=' + Date.now() + '&r=' + crypto.randomUUID();

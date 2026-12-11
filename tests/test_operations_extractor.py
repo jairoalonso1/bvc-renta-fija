@@ -141,3 +141,18 @@ def test_official_operations_api_maps_contado_and_simultaneo():
     df = BVCRentaFija._normalizar_operaciones_api(payload, "CDTFALS0V-TEST", date(2026, 10, 9), "deuda_corporativa")
     assert list(df["Tipo_operacion"]) == ["Contado", "Simultaneo"]
     assert list(df["Hora"]) == ["10:26", "10:27"]
+
+
+def test_private_query_preserves_frontend_filters_and_exact_scope():
+    from urllib.parse import urlencode, parse_qs
+    from bvc_renta_fija.client import BVCOperationsExtractionError
+    params = {"filters[marketDataRfPub][tradeDate]":"2026-12-11",
+              "filters[marketDataRfPub][symbol]":"TFIT16300632",
+              "filters[marketDataRfPub][segment]":"D2D"}
+    url = "https://rest.bvc.com.co/market-information/rf/lvl-3/operation?"
+    result = parse_qs(BVCRentaFija._consulta_privada_frontend(url+urlencode(params), date(2026,10,26), "TFIT16300632"))
+    assert result["filters[marketDataRfPub][tradeDate]"] == ["2026-10-26"]
+    assert result["filters[marketDataRfPub][segment]"] == ["D2D"]
+    params["filters[marketDataRfPub][segment]"] = "A2A"
+    with pytest.raises(BVCOperationsExtractionError):
+        BVCRentaFija._consulta_privada_frontend(url+urlencode(params), date(2026,10,26), "TFIT16300632")

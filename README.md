@@ -100,3 +100,17 @@ with BVCRentaFija() as bvc:
 Sin límite predeterminado de emisiones. `max_titulos` limita por segmento y se declara en el diagnóstico. `permitir_parcial=True` permite recuperar filas verificadas cuando una parte de la extracción falla; por defecto se lanza una excepción. La columna adicional `Identificador_emision` conserva el identificador consultado (para deuda pública, el símbolo del listado). `Cantidad` conserva el dato original sin asumir unidades ni moneda. El HTML permite filtrar por tipo y buscar NEMO/emisión. Los reportes de rango consultan cada día hábil aproximado del intervalo; los errores se identifican en el diagnóstico.
 
 El listado verificado se obtiene del JSON oficial lvl-2, no de la tabla HTML que puede mostrar un subconjunto de tipos de negociación. Se conservan `Identificador_emision` y `Tipo_negociacion` tal como los publica la fuente; la periodicidad conserva el código original de BVC. Los identificadores se consultan una vez por emisión sin perder el formato exacto del origen.
+
+
+**Disponibilidad por segmento:** la integración histórica de 2026-10-26 verificó las operaciones corporativas y las de deuda pública segmento público. Para el segmento privado D2D, el listado oficial registró cantidad y volumen cero en 39 referencias, mientras el endpoint de detalle respondió HTTP 417 (`FIXED-RENT-7`). Un fallo de origen nunca se interpreta como ausencia confirmada de operaciones. Las consultas de todo el mercado son estrictas; `permitir_parcial=True` recupera los segmentos disponibles con diagnóstico explícito, sin afirmar cobertura total. Consulte el workflow de aceptación en GitHub para el estado real de cada segmento.
+
+### Informe institucional Frontera Eficiente
+
+```python
+from bvc_renta_fija import BVCRentaFija
+from bvc_renta_fija.market_reports import generar_reporte_operaciones_dia
+with BVCRentaFija() as bvc:
+    generar_reporte_operaciones_dia(bvc, fecha="2026-10-26", segmento="deuda_corporativa", unidad_volumen="COP")
+```
+
+HTML autónomo, logo original v2.1 integrado, impresión PDF y exportación CSV. Véase [especificación](docs/reportes_mercado.md).
