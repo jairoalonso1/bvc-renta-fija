@@ -500,6 +500,7 @@ class BVCRentaFija:
             if not rows:
                 logger.info("Listado BVC verificado sin movimientos: %s %s", segmento, target)
                 return pd.DataFrame(), []
+            logger.warning("BVC listing schema: %s rows; sample=%r", len(rows), rows[:2])
             identifiers = []
             for row in rows:
                 if not isinstance(row, dict):
