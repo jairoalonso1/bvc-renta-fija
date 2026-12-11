@@ -5,5 +5,8 @@ bvc_renta_fija — Scraper y reportes de renta fija de la Bolsa de Valores de Co
 from .client import BVCRentaFija, BVCOperationsExtractionError
 from .report import generar_reporte_html, enriquecer, generar_reporte_corporativa
 
-__version__ = "0.3.6"
-__all__ = ["BVCRentaFija", "BVCOperationsExtractionError", "generar_reporte_html", "enriquecer", "generar_reporte_corporativa"]
+from .market_reports import generar_reporte_operaciones_dia, generar_reporte_cierres_tes
+from .tes_curves import calcular_curvas_tes
+
+__version__ = "0.3.7"
+__all__ = ["BVCRentaFija", "BVCOperationsExtractionError", "generar_reporte_html", "enriquecer", "generar_reporte_corporativa", "generar_reporte_operaciones_dia", "generar_reporte_cierres_tes", "calcular_curvas_tes"]

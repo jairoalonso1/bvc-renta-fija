@@ -14,6 +14,7 @@ import unicodedata
 import pandas as pd
 
 from .market_template import TEMPLATE
+from .tes_curves import SEGMENT as TES_SEGMENT, render_curves
 
 SEGMENTS = {"deuda_corporativa": "Deuda corporativa", "deuda_publica_segmento_publico": "Deuda pública · segmento público", "deuda_publica_segmento_privado": "Deuda pública · segmento privado"}
 ID = "Identificador_emision"
@@ -239,7 +240,7 @@ def _render(m, brand, unidad):
     if brand == "Frontera Eficiente":
         raw = files("bvc_renta_fija").joinpath("assets/lockup_frontera_eficiente.png").read_bytes()
         brand_lockup = f'<img class="brand-logo" src="data:image/png;base64,{b64encode(raw).decode("ascii")}" alt="Frontera Eficiente — Inteligencia Financiera en Acción">'
-    replacements={"BRAND_LOCKUP":brand_lockup,"BRAND":escape(brand),"DATE":m["date"],"SEGMENT":escape(SEGMENTS[m["segment"]]),"SCOPE":escape(m["nemo"] or "Todas las emisiones"),"STATUS":status,"STATUS_CLASS":"good" if m["valid"] else "warn","UNIT":escape(unidad),"CARDS":cards,"RECON":rec,"INDEX":_bars(m["index"],unidad),"MARKET":_bars(m["market"],unidad),"ISSUER":_bars(m["issuer"],unidad,8),"PRIMARY":_bars(m["primary"],unidad,5),"BUCKET":bucket,"INDEX_MATRIX":index_matrix,"INTRADAY":_bars(m["intraday"],unidad,24,chronological=True),"SESSION":"Intradiario · sujeto a actualización" if m["date"]==_date(None).isoformat() else "Sesión histórica · no equivale a cierre oficial","NOTES":"".join(f"<li>{escape(x)}</li>" for x in notes),"DETAIL":details,"OPTIONS":types,"GENERATED":datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M COT"),"COUNT":str(len(o))}
+    replacements={"TES_CURVES":render_curves(m,unidad) if m["segment"] == TES_SEGMENT else "", "BRAND_LOCKUP":brand_lockup,"BRAND":escape(brand),"DATE":m["date"],"SEGMENT":escape(SEGMENTS[m["segment"]]),"SCOPE":escape(m["nemo"] or "Todas las emisiones"),"STATUS":status,"STATUS_CLASS":"good" if m["valid"] else "warn","UNIT":escape(unidad),"CARDS":cards,"RECON":rec,"INDEX":_bars(m["index"],unidad),"MARKET":_bars(m["market"],unidad),"ISSUER":_bars(m["issuer"],unidad,8),"PRIMARY":_bars(m["primary"],unidad,5),"BUCKET":bucket,"INDEX_MATRIX":index_matrix,"INTRADAY":_bars(m["intraday"],unidad,24,chronological=True),"SESSION":"Intradiario · sujeto a actualización" if m["date"]==_date(None).isoformat() else "Sesión histórica · no equivale a cierre oficial","NOTES":"".join(f"<li>{escape(x)}</li>" for x in notes),"DETAIL":details,"OPTIONS":types,"GENERATED":datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M COT"),"COUNT":str(len(o))}
     return re.sub(r"@@([A-Z_]+)@@",lambda x: replacements[x.group(1)],TEMPLATE)
 
 
@@ -262,3 +263,14 @@ def generar_reporte_operaciones_dia(cliente, *, fecha=None, segmento="deuda_corp
     listado=getattr(cliente,"get_"+segmento)(fecha=day)
     operaciones=cliente.get_operaciones_dia(fecha=day,segmento=segmento,nemotecnico=nemotecnico)
     return ReportBuilder().operaciones_diarias(listado,operaciones,fecha=day,segmento=segmento,nemotecnico=nemotecnico,diagnostico=cliente.last_operations_diagnostics,output_html=output_html or f"frontera_{segmento}_{day.isoformat()}.html",permitir_parcial=permitir_parcial,unidad_volumen=unidad_volumen)
+
+
+def generar_reporte_cierres_tes(cliente, *, fecha=None, output_html=None,
+                                 nemotecnico=None, permitir_parcial=False,
+                                 unidad_volumen="Unidad BVC"):
+    """Generate the public debt report including TFIT, TUVT and TCO observed curves."""
+    day = _date(fecha)
+    return generar_reporte_operaciones_dia(
+        cliente, fecha=day, segmento=TES_SEGMENT, nemotecnico=nemotecnico,
+        output_html=output_html or f"frontera_curvas_tes_{day.isoformat()}.html",
+        permitir_parcial=permitir_parcial, unidad_volumen=unidad_volumen)
