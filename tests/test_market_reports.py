@@ -58,3 +58,25 @@ def test_official_brand_lockup_is_packaged(tmp_path):
     assert embedded == files("bvc_renta_fija").joinpath("assets/lockup_frontera_eficiente.png").read_bytes()
     assert hashlib.sha256(embedded).hexdigest() == "e42c3d88da039bbd730a4c08fbc8a305e70d37dbd6c62257fb7ed4bac4f8461d"
     assert "#0B1F3B" in h and "Un producto de Frontera Eficiente" in h
+
+
+def test_colombian_number_format_and_csv_raw_values(tmp_path):
+    from bvc_renta_fija.market_reports import _raw
+    from decimal import Decimal
+    assert _raw(1250000000.5) == "1.250.000.000,5"
+    assert _raw(Decimal("12345678901234567890.123456")) == "12.345.678.901.234.567.890,123456"
+    assert _raw(-0.025) == "-0,025"
+    assert _raw(1e-7) == "0,0000001"
+    assert _raw(None) == "—"
+    assert _raw(float("nan")) == "—"
+    l,o,d=frames()
+    o.loc[0,"Cantidad"]=1250000000
+    o["Volúmenes"] = o["Volúmenes"].astype(float)
+    o.loc[0,"Volúmenes"]=1250000000.5
+    o.loc[0,"Tasa"]=13.1234
+    path=ReportBuilder().operaciones_diarias(l,o,fecha="2026-10-26",segmento="deuda_corporativa",diagnostico=d,output_html=tmp_path/"r.html")
+    h=path.read_text()
+    assert 'data-raw="1250000000,5">1.250.000.000,5</td>' in h
+    assert 'data-raw="1250000000">1.250.000.000</td>' in h
+    assert 'data-raw="13,1234">13,1234</td>' in h
+    assert 'cell(c.dataset.raw??c.textContent)' in h
