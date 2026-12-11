@@ -114,3 +114,17 @@ with BVCRentaFija() as bvc:
 ```
 
 HTML autónomo, logo original v2.1 integrado, impresión PDF y exportación CSV. Véase [especificación](docs/reportes_mercado.md).
+
+
+### Curvas TES y TCO de negociación (0.3.7)
+
+El informe de deuda pública, segmento público, incorpora tres gráficas independientes: TFIT (COP), TUVT (UVR) y TCO. Para cada emisión exacta se calcula la tasa promedio ponderada por volumen **solo de contado**, sumando tasa BVC por volumen y dividiendo por el volumen elegible. El plazo se calcula en días reales / 365,25 a partir de la fecha de negociación. No se mezclan tasas reales y nominales, ni simultáneas, repos o TTV. Las referencias sin operaciones se conservan en la tabla sin tasa imputada. Una referencia con tasas faltantes en operaciones de volumen positivo, volumen inválido o vencimiento no utilizable no se dibuja. El volumen listado y el detalle se concilian por referencia. Una sola observación se presenta como punto, no como curva ajustada. Son rendimientos de negociación observados, no curvas cero cupón ni valoraciones o cierres oficiales. Los importes mantienen la unidad publicada por BVC; especifique COP solo cuando corresponda.
+
+~~~python
+from bvc_renta_fija import BVCRentaFija, generar_reporte_cierres_tes
+
+with BVCRentaFija() as bvc:
+    generar_reporte_cierres_tes(bvc, fecha="2026-10-26", unidad_volumen="COP")
+~~~
+
+El mismo módulo expone calcular_curvas_tes(listado, operaciones, fecha=..., diagnostico=...) para obtener un DataFrame reutilizable con las tasas, plazos, volúmenes, número de operaciones y estado de calidad por emisión. La ausencia de fecha en la función de reporte usa el día actual de Bogotá.

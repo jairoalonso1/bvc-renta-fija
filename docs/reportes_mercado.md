@@ -71,3 +71,17 @@ bvc_renta_fija/
 
 ### Identidad corporativa
 Manual H1-BRD-005 v2.1 (2026-11-23). Lockup corporativo original de Frontera Eficiente del kit oficial, sin redibujo. Azul Noche #0B1F3B, Cobalto #1D63ED, Esmeralda #0FA968, neutros pizarra y Fondo Hielo #F8FAFC. Encabezado institucional, tipografías Plus Jakarta Sans / Inter / JetBrains Mono (alternativas locales si no están instaladas), impresión A4 horizontal. No se inventa una submarca ni se distribuyen tipografías. El activo gráfico queda incluido en el wheel y se embebe como data URI para uso offline.
+
+
+### Curvas TES y TCO de negociación (0.3.7)
+
+El informe de deuda pública, segmento público, incorpora tres gráficas independientes: TFIT (COP), TUVT (UVR) y TCO. Para cada emisión exacta se calcula la tasa promedio ponderada por volumen **solo de contado**, sumando tasa BVC por volumen y dividiendo por el volumen elegible. El plazo se calcula en días reales / 365,25 a partir de la fecha de negociación. No se mezclan tasas reales y nominales, ni simultáneas, repos o TTV. Las referencias sin operaciones se conservan en la tabla sin tasa imputada. Una referencia con tasas faltantes en operaciones de volumen positivo, volumen inválido o vencimiento no utilizable no se dibuja. El volumen listado y el detalle se concilian por referencia. Una sola observación se presenta como punto, no como curva ajustada. Son rendimientos de negociación observados, no curvas cero cupón ni valoraciones o cierres oficiales. Los importes mantienen la unidad publicada por BVC; especifique COP solo cuando corresponda.
+
+~~~python
+from bvc_renta_fija import BVCRentaFija, generar_reporte_cierres_tes
+
+with BVCRentaFija() as bvc:
+    generar_reporte_cierres_tes(bvc, fecha="2026-10-26", unidad_volumen="COP")
+~~~
+
+El mismo módulo expone calcular_curvas_tes(listado, operaciones, fecha=..., diagnostico=...) para obtener un DataFrame reutilizable con las tasas, plazos, volúmenes, número de operaciones y estado de calidad por emisión. La ausencia de fecha en la función de reporte usa el día actual de Bogotá.
