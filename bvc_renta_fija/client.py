@@ -13,6 +13,9 @@ from __future__ import annotations
 import io
 import logging
 import re
+import unicodedata
+from urllib.parse import parse_qs, urlparse, urlencode
+from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Optional, Union
@@ -37,6 +40,10 @@ class BVCSegmentSelectionError(RuntimeError):
     """Raised when BVC cannot confirm selection of the requested segment."""
 
 
+class BVCListingExtractionError(RuntimeError):
+    """The source listing could not be verified."""
+
+
 class BVCOperationsExtractionError(RuntimeError):
     """Raised when all BVC operation queries fail, rather than implying no trades."""
 
@@ -57,8 +64,21 @@ SEGMENTO_LABELS = {
 
 FechaLike = Union[str, date]
 
+OP_COLUMNS = ["Hora", "Rueda", "Precio", "Tasa", "Cantidad", "Volúmenes", "Procedencia",
+              "Tipo_operacion", "Nemotecnico", "Fecha", "Segmento", "Fuente_datos", "Identificador_emision"]
+
+
+def _hoy_bvc() -> date:
+    return datetime.now(ZoneInfo("America/Bogota")).date()
+
+
+def _no_movimientos(text: str) -> bool:
+    return any(s in text.casefold() for s in ("no hay cifras", "no hay movimientos", "no tenemos movimientos"))
+
 
 def _parse_fecha(fecha: FechaLike) -> date:
+    if isinstance(fecha, datetime):
+        return fecha.date()
     if isinstance(fecha, date):
         return fecha
     for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y/%m/%d"):
@@ -132,6 +152,54 @@ class BVCRentaFija:
         if self._playwright:
             self._playwright.stop()
             self._playwright = None
+
+    @staticmethod
+    def _col_nemotecnico(df: pd.DataFrame) -> Optional[str]:
+        if df is None:
+            return None
+        for column in df.columns:
+            label = unicodedata.normalize("NFKD", str(column))
+            key = re.sub(r"[^a-z0-9]", "", label.casefold())
+            if "nemotecnico" in key:
+                return column
+        return None
+
+    @staticmethod
+    def _limpiar(df: pd.DataFrame) -> pd.DataFrame:
+        """Preserva los valores numéricos y normaliza encabezados y texto."""
+        if df is None:
+            return pd.DataFrame()
+        out = df.copy()
+        def clean(value):
+            if not isinstance(value, str):
+                return value
+            return re.sub(r"\s+", " ", value.replace("\xa0", " ").replace("\u200b", "")).strip() or pd.NA
+        names, used = [], set()
+        for i, column in enumerate(out.columns):
+            parts = column if isinstance(column, tuple) else (column,)
+            labels = []
+            for part in parts:
+                label = clean(str(part))
+                if isinstance(label, str) and not label.casefold().startswith("unnamed:") and label not in labels:
+                    labels.append(label)
+            base = " ".join(labels) or f"columna_{i + 1}"
+            label, suffix = base, 1
+            while label in used:
+                label = f"{base}_{suffix}"
+                suffix += 1
+            names.append(label)
+            used.add(label)
+        out.columns = names
+        for col in out.columns:
+            if pd.api.types.is_object_dtype(out[col]) or pd.api.types.is_string_dtype(out[col]):
+                out[col] = out[col].map(clean)
+        out = out.dropna(how="all")
+        nemo = BVCRentaFija._col_nemotecnico(out)
+        if nemo is not None:
+            values = out[nemo].astype("string").fillna("")
+            repeated = values.str.casefold().isin({"nemotecnico", "nemotécnico"})
+            out = out.loc[~(values.map(_no_movimientos) | repeated | values.eq(""))]
+        return out.reset_index(drop=True)
 
     # ------------------------------------------------------------------
     # API pública — segmentos
@@ -236,47 +304,61 @@ class BVCRentaFija:
         El frontend actual usa contado, repo y ttv; se mantiene compatibilidad
         con la clave histórica simultaneo.
         """
-        cols = ["Hora", "Rueda", "Precio", "Tasa", "Cantidad", "Volúmenes", "Procedencia", "Tipo_operacion"]
-        outcols = cols + ["Nemotecnico", "Fecha", "Segmento", "Fuente_datos"]
         data = payload.get("data") if isinstance(payload, dict) else None
-        tab = data.get("tab", {}) if isinstance(data, dict) else {}
-        normalized = []
+        tab = data.get("tab") if isinstance(data, dict) else None
         if not isinstance(tab, dict):
-            tab = {}
-
-        operation_types = (
-            ("contado", "Contado"),
-            ("simultaneo", "Simultaneo"),
-            ("simultaneas", "Simultaneas"),
-            ("repo", "Repo"),
-            ("ttv", "TTV"),
-        )
-        display_symbol = str(nemotecnico).strip().upper().split("-", 1)[0]
-        for operation_key, operation_label in operation_types:
-            rows = tab.get(operation_key, [])
+            raise BVCOperationsExtractionError("Respuesta de operaciones BVC sin data.tab válido")
+        labels = {"contado": "Contado", "simultaneo": "Simultaneo",
+                  "simultaneas": "Simultaneas", "repo": "Repo", "ttv": "TTV"}
+        normalized = []
+        identifier = str(nemotecnico).strip()
+        display_symbol = identifier.split("-", 1)[0].upper()
+        fields = {"time", "board", "price", "rate", "quantity", "volume", "origin"}
+        for key in list(labels) + [key for key in tab if key not in labels]:
+            if key not in tab:
+                continue
+            rows = tab[key]
+            known = key in labels
             if not isinstance(rows, list):
+                if known:
+                    raise BVCOperationsExtractionError(f"Tabla de operaciones inválida: {key}")
+                continue
+            if not known and not any(isinstance(row, dict) and "time" in row and fields.intersection(row) - {"time"} for row in rows):
                 continue
             for item in rows:
-                if not isinstance(item, dict):
-                    continue
+                if not isinstance(item, dict) or not fields.intersection(item):
+                    raise BVCOperationsExtractionError(f"Fila de operaciones inválida: {key}")
                 origin = item.get("origin")
                 if isinstance(origin, dict):
                     origin = origin.get("es") or origin.get("en")
                 normalized.append({
-                    "Hora": item.get("time"),
-                    "Rueda": item.get("board"),
-                    "Precio": item.get("price"),
-                    "Tasa": item.get("rate"),
-                    "Cantidad": item.get("quantity"),
-                    "Volúmenes": item.get("volume"),
-                    "Procedencia": origin,
-                    "Tipo_operacion": operation_label,
-                    "Nemotecnico": display_symbol,
-                    "Fecha": fecha.isoformat(),
-                    "Segmento": segmento,
-                    "Fuente_datos": "BVC",
+                    "Hora": item.get("time"), "Rueda": item.get("board"),
+                    "Precio": item.get("price"), "Tasa": item.get("rate"),
+                    "Cantidad": item.get("quantity"), "Volúmenes": item.get("volume"),
+                    "Procedencia": origin, "Tipo_operacion": labels.get(key, key),
+                    "Nemotecnico": display_symbol, "Fecha": fecha.isoformat(),
+                    "Segmento": segmento, "Fuente_datos": "BVC",
+                    "Identificador_emision": identifier,
                 })
-        return pd.DataFrame(normalized, columns=outcols)
+        return pd.DataFrame(normalized, columns=OP_COLUMNS)
+
+    @staticmethod
+    def _consulta_privada_frontend(url: str, target: date, symbol: str) -> str:
+        """Reutiliza los filtros reales D2D del frontend; no deduce operaciones de otro segmento."""
+        parsed = urlparse(url)
+        if parsed.hostname != "rest.bvc.com.co" or parsed.path.rstrip("/") != "/market-information/rf/lvl-3/operation":
+            raise BVCOperationsExtractionError("URL de operaciones D2D no verificable")
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        scoped = {k: v for k, v in params.items() if "marketdatarfpub" in k.casefold()}
+        segments = [v for k, v in scoped.items() if "segment" in k.casefold()]
+        dates = [k for k in scoped if "date" in k.casefold()]
+        symbols = [k for k in scoped if "symbol" in k.casefold() or "mnemonic" in k.casefold()]
+        if segments != [["D2D"]] or len(dates) != 1 or len(symbols) != 1:
+            raise BVCOperationsExtractionError(f"Frontend D2D sin filtros explícitos verificables: {sorted(scoped)}; segmento={segments}")
+        if len(params[symbols[0]]) != 1 or params[symbols[0]][0].casefold() != symbol.casefold():
+            raise BVCOperationsExtractionError("Frontend D2D solicitó un identificador diferente")
+        params[dates[0]] = [target.isoformat()]
+        return urlencode(params, doseq=True)
 
     def get_operaciones_titulo(self, nemotecnico: str, fecha: Optional[FechaLike] = None, segmento: Optional[Segmento] = "deuda_corporativa", slug_url: Optional[str] = None) -> pd.DataFrame:
         """Consulta la API de operaciones BVC usando el mismo handshake del sitio oficial.
@@ -285,10 +367,15 @@ class BVCRentaFija:
         los encabezados token y k a rest.bvc.com.co. Se captura k de la petición
         que genera el propio frontend para evitar codificar credenciales.
         """
-        target = _parse_fecha(fecha) if fecha is not None else date.today()
-        symbol = str(nemotecnico).strip().upper()
-        outcols = ["Hora", "Rueda", "Precio", "Tasa", "Cantidad", "Volúmenes", "Procedencia", "Tipo_operacion",
-                   "Nemotecnico", "Fecha", "Segmento", "Fuente_datos"]
+        target = _parse_fecha(fecha) if fecha is not None else _hoy_bvc()
+        symbol = str(nemotecnico).strip()
+        if '-' not in symbol:
+            symbol = symbol.upper()
+        outcols = OP_COLUMNS
+        if segmento not in SEGMENTO_LABELS:
+            raise ValueError(f"Segmento inválido: {segmento}")
+        if not symbol or not re.fullmatch(r"[A-Za-z0-9._+-]+", symbol):
+            raise ValueError("Identificador de emisión inválido")
         if segmento == "deuda_publica_segmento_publico":
             filter_key, segment_filter = "marketDataRfPub", "&filters[marketDataRfPub][segment]=A2A"
         elif segmento == "deuda_publica_segmento_privado":
@@ -300,14 +387,31 @@ class BVCRentaFija:
         assert self._browser is not None
         page = self._context.new_page()
         captured = {}
+        private_responses = []
+
+        def capture_private_response(response):
+            if segmento != "deuda_publica_segmento_privado":
+                return
+            parsed = urlparse(response.url)
+            if parsed.hostname != "rest.bvc.com.co" or parsed.path.rstrip("/") != "/market-information/rf/lvl-3/operation":
+                return
+            try:
+                actual = parse_qs(parsed.query, keep_blank_values=True)
+                expected = parse_qs(self._consulta_privada_frontend(response.url, target, symbol), keep_blank_values=True)
+                if actual == expected:
+                    private_responses.append(response)
+            except BVCOperationsExtractionError:
+                return
 
         def capture_api_headers(request):
             if "rest.bvc.com.co/market-information/rf/lvl-3/operation" in request.url:
                 headers = request.headers
                 if headers.get("k"):
                     captured["k"] = headers["k"]
+                    captured["url"] = request.url
 
         page.on("request", capture_api_headers)
+        page.on("response", capture_private_response)
         try:
             page.set_default_timeout(self.timeout)
             url = slug_url or self._detalle_url(segmento, symbol, "operaciones")
@@ -329,10 +433,36 @@ class BVCRentaFija:
                     f"capturar el encabezado k. URL={page.url!r}; título={page.title()!r}"
                 )
 
-            query = (
-                f"filters[{filter_key}][tradeDate]={target.isoformat()}"
-                f"&filters[{filter_key}][symbol]={symbol}{segment_filter}"
-            )
+            if segmento == "deuda_publica_segmento_privado":
+                # Prefer the response generated by the source UI itself for the exact date.
+                try:
+                    self._seleccionar_fecha(page, target)
+                    for _ in range(40):
+                        if private_responses:
+                            break
+                        page.wait_for_timeout(250)
+                except BVCDateSelectionError as exc:
+                    logger.warning("No se confirmó el calendario D2D: %s", exc)
+                if private_responses:
+                    response = private_responses[-1]
+                    if not response.ok:
+                        try:
+                            body = response.json()
+                            code = body.get("code", "") if isinstance(body, dict) else ""
+                        except Exception:
+                            code = ""
+                        raise BVCOperationsExtractionError(
+                            f"BVC frontend D2D HTTP {response.status} {code}: "
+                            f"detalle no verificable para {symbol} {target.isoformat()}"
+                        )
+                    result = response.json()
+                    return self._normalizar_operaciones_api(result, symbol, target, segmento)[outcols]
+                # If the picker does not generate a request, preserve its verified filters.
+                query = self._consulta_privada_frontend(captured.get("url", ""), target, symbol)
+                logger.info("Filtros D2D verificados: %s", sorted(parse_qs(query)))
+            else:
+                query = urlencode({f"filters[{filter_key}][tradeDate]": target.isoformat(),
+                                   f"filters[{filter_key}][symbol]": symbol}) + segment_filter
             result = page.evaluate(
                 """async ({query, k}) => {
                     const handshakeUrl = '/api/handshake?ts=' + Date.now() + '&r=' + crypto.randomUUID();
@@ -358,56 +488,131 @@ class BVCRentaFija:
         finally:
             page.close()
 
-    def _get_identificadores_emision(self, fecha: FechaLike, segmento: Segmento) -> list[str]:
-        """Obtiene los identificadores completos de emisión desde la respuesta JSON de BVC.
+    @staticmethod
+    def _listing_query_matches(url: str, target: date, segmento: Segmento) -> bool:
+        """Verify the actual request, not just the selected tab or date control."""
+        parsed = urlparse(url)
+        if parsed.hostname != "rest.bvc.com.co" or parsed.path.rstrip("/") != "/market-information/rf/lvl-2":
+            return False
+        params = parse_qs(parsed.query)
+        key = "marketdatarfpriv" if segmento == "deuda_corporativa" else "marketdatarfpub"
+        scoped = {k.casefold(): values for k, values in params.items() if key in k.casefold()}
+        if not scoped:
+            return False
+        if not any(str(v).startswith(target.isoformat()) for k, values in scoped.items()
+                   if "date" in k for v in values):
+            return False
+        if segmento != "deuda_corporativa":
+            expected = "A2A" if segmento == "deuda_publica_segmento_publico" else "D2D"
+            if not any(str(v).upper() == expected for k, values in scoped.items()
+                       if "segment" in k for v in values):
+                return False
+        return True
 
-        El listado HTML muestra solo el nemotécnico corto y puede mezclar varias
-        emisiones del mismo instrumento. La respuesta lvl-2 contiene `mnemonic`
-        con el identificador exacto que requiere la ficha intradía.
-        """
-        target = _parse_fecha(fecha)
+    @staticmethod
+    def _normalizar_listado_api(rows: list[dict]) -> pd.DataFrame:
+        """Normalize the verified lvl-2 response without dropping trade categories."""
+        mapping = {"titleClass": "Clase de título", "issuer": "Emisor",
+                   "couponRate": "Tasa facial", "expirationDate": "Fecha de vencimiento",
+                   "index": "Indice", "quantity": "Cantidad", "volume": "Volúmenes",
+                   "frequency": "Periodicidad", "tradeType": "Tipo_negociacion",
+                   "lastPrice": "Último precio", "percentageVariation": "Variación porcentual",
+                   "lastYield": "Último rendimiento", "pbsVariation": "Variación pbs"}
+        columns = ["Nemotécnico", "Emisor", "Clase de título", "Fecha de vencimiento",
+                   "Periodicidad", "Tasa facial", "Indice", "Cantidad", "Volúmenes",
+                   "Tipo_negociacion", "Identificador_emision", "Último precio",
+                   "Variación porcentual", "Último rendimiento", "Variación pbs"]
+        normalized = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise BVCListingExtractionError("Registro inválido en listado JSON BVC")
+            ident = row.get("mnemonic") or row.get("symbol")
+            if not isinstance(ident, str) or not ident.strip():
+                raise BVCListingExtractionError(f"Listado JSON sin identificador; campos={sorted(row)}")
+            if not {"quantity", "volume"}.issubset(row):
+                raise BVCListingExtractionError(f"Listado JSON sin cantidad/volumen; campos={sorted(row)}")
+            entry = {target: row.get(key) for key, target in mapping.items()}
+            ident = ident.strip()
+            entry["Nemotécnico"] = ident.split("-", 1)[0].upper()
+            entry["Identificador_emision"] = ident
+            expiration = entry["Fecha de vencimiento"]
+            if isinstance(expiration, str):
+                entry["Fecha de vencimiento"] = expiration[:10].replace("-", "/")
+            normalized.append(entry)
+        result = pd.DataFrame(normalized, columns=columns)
+        result.attrs["fuente"] = "BVC lvl-2"
+        return result
+
+    def _read_listing(self, segmento: Segmento, fecha: Optional[date]) -> tuple[pd.DataFrame, list[str]]:
+        """Use the complete verified JSON listing rather than the rendered table subset."""
         self._start()
-        assert self._browser is not None
         page = self._context.new_page()
-        responses: list[list[dict]] = []
-
+        received = []
         def capture(response):
-            if "market-information/rf/lvl-2?" not in response.url or target.isoformat() not in response.url:
+            parsed = urlparse(response.url)
+            if parsed.hostname != "rest.bvc.com.co" or parsed.path.rstrip("/") != "/market-information/rf/lvl-2":
                 return
             try:
-                payload = response.json()
-                rows = payload.get("data", {}).get("tab", [])
-                if isinstance(rows, list) and rows and isinstance(rows[0], dict) and "mnemonic" in rows[0]:
-                    responses.append(rows)
+                body = response.json() if response.ok else None
+                data = body.get("data") if isinstance(body, dict) else None
+                rows = data.get("tab") if isinstance(data, dict) else None
+                received.append((response.url, response.status, rows))
             except Exception:
-                return
+                received.append((response.url, response.status, None))
 
         page.on("response", capture)
         try:
             page.set_default_timeout(self.timeout)
-            page.goto("https://www.bvc.com.co/mercado-local-en-linea?tab=renta-fija_deuda-corporativa", wait_until="domcontentloaded")
-            page.wait_for_timeout(1800)
-            self._seleccionar_fecha(page, target)
-            page.wait_for_timeout(1800)
-            if not responses:
-                raise RuntimeError(f"BVC no devolvió el listado JSON de emisiones para {target.isoformat()}")
-            # La última respuesta corresponde al estado final tras aplicar la fecha.
-            rows = responses[-1]
-            ids = []
-            seen = set()
-            for row in rows:
-                value = row.get("mnemonic")
-                if not isinstance(value, str) or not value.strip():
-                    continue
-                value = value.strip()
-                if value.upper() not in seen:
-                    ids.append(value)
-                    seen.add(value.upper())
-            return ids
+            page.goto(BASE_URL, wait_until="domcontentloaded")
+            page.get_by_text(SEGMENTO_LABELS[segmento], exact=True).first.wait_for(state="visible", timeout=self.timeout)
+            self._seleccionar_segmento(page, segmento)
+            if fecha is not None:
+                self._seleccionar_fecha(page, fecha)
+                target = fecha
+            else:
+                selector = page.locator('input[name="date"][type="date"]').first
+                if not selector.count():
+                    raise BVCDateSelectionError("BVC no confirmó la fecha del listado")
+                target = _parse_fecha(selector.input_value())
+
+            # Do not mistake the previous session's loading/empty placeholder for
+            # the requested date. The matching API response must be available.
+            matches = []
+            for _ in range(max(1, self.timeout // 250)):
+                matches = [(status, rows) for url, status, rows in received
+                           if self._listing_query_matches(url, target, segmento)]
+                if matches and isinstance(matches[-1][1], list):
+                    break
+                page.wait_for_timeout(250)
+            else:
+                # Expose only filter names/values, never authentication headers.
+                observed = [{"filters": {k: v for k, v in parse_qs(urlparse(url).query).items()
+                                         if "filters[" in k and ("date" in k.casefold() or "segment" in k.casefold())},
+                             "status": status, "rows": len(rows) if isinstance(rows, list) else None,
+                             "fields": sorted(rows[0]) if isinstance(rows, list) and rows and isinstance(rows[0], dict) else []}
+                            for url, status, rows in received[-8:]]
+                raise BVCListingExtractionError(
+                    f"BVC no confirmó la respuesta de listado para {segmento} {target}; respuestas={observed}"
+                )
+            status, rows = matches[-1]
+            if not rows:
+                logger.info("Listado BVC verificado sin movimientos: %s %s", segmento, target)
+                return pd.DataFrame(), []
+            listing = self._normalizar_listado_api(rows)
+            identifiers = list(dict.fromkeys(listing["Identificador_emision"].tolist()))
+            logger.info("Listado JSON BVC: %d filas, %d emisiones, categorías=%s",
+                        len(listing), len(identifiers),
+                        listing["Tipo_negociacion"].value_counts(dropna=False).to_dict())
+            return listing, identifiers
         finally:
             page.close()
 
-    def get_operaciones_dia(self, fecha: Optional[FechaLike] = None, segmento: Optional[Segmento] = "deuda_corporativa", max_titulos: Optional[int] = None) -> pd.DataFrame:
+    def _get_identificadores_emision(self, fecha: FechaLike, segmento: Segmento) -> list[str]:
+        """Return the source emission identifiers for the verified date and segment."""
+        _, identifiers = self._read_listing(segmento, _parse_fecha(fecha))
+        return identifiers
+
+    def get_operaciones_dia(self, fecha: Optional[FechaLike] = None, segmento: Optional[Segmento] = "deuda_corporativa", max_titulos: Optional[int] = None, *, nemotecnico: Optional[str] = None) -> pd.DataFrame:
         """Consolida operaciones intradía y deja diagnóstico de las consultas.
 
         Si fallan todas las consultas por errores técnicos, lanza
@@ -415,11 +620,15 @@ class BVCRentaFija:
         conserva como sin operaciones, pero no se confunde con un fallo de
         extracción.
         """
-        outcols = ["Hora", "Rueda", "Precio", "Tasa", "Cantidad", "Volúmenes",
-                   "Procedencia", "Tipo_operacion", "Nemotecnico", "Fecha",
-                   "Segmento", "Fuente_datos"]
+        outcols = OP_COLUMNS
         seg = segmento or "deuda_corporativa"
-        target = date.today() if fecha is None else _parse_fecha(fecha)
+        target = _hoy_bvc() if fecha is None else _parse_fecha(fecha)
+        if seg not in SEGMENTO_LABELS:
+            raise ValueError(f"Segmento inválido: {seg}")
+        if max_titulos is not None and (isinstance(max_titulos, bool) or not isinstance(max_titulos, int) or max_titulos <= 0):
+            raise ValueError("max_titulos debe ser entero positivo o None")
+        if nemotecnico is not None and not nemotecnico.strip():
+            raise ValueError("nemotecnico vacío")
         diagnostics = {
             "fecha": target.isoformat(),
             "segmento": seg,
@@ -434,29 +643,28 @@ class BVCRentaFija:
         self.last_operations_diagnostics = diagnostics
 
         try:
-            if seg == "deuda_corporativa":
-                identifiers = self._get_identificadores_emision(target, seg)
-            else:
-                listing = self._get(seg, fecha=target)
-                col = self._col_nemotecnico(listing)
-                if listing.empty or col is None:
-                    diagnostics["estado"] = "sin_listado"
-                    return pd.DataFrame(columns=outcols)
-                identifiers = (
-                    listing[col].dropna().astype(str).str.strip()
-                    .str.upper().drop_duplicates().tolist()
-                )
+            identifiers = self._get_identificadores_emision(target, seg)
+            identifiers = list(dict.fromkeys(str(i).strip() for i in identifiers if str(i).strip()))
+            if nemotecnico is not None:
+                symbol = nemotecnico.strip().upper()
+                identifiers = [i for i in identifiers if i.upper() == symbol or i.split("-", 1)[0].upper() == symbol]
         except Exception as exc:
             diagnostics["estado"] = "error_listado"
             diagnostics["error"] = str(exc)[:1000]
             raise
 
-        if max_titulos is not None:
-            identifiers = identifiers[:max(1, int(max_titulos))]
         diagnostics["emisiones_encontradas"] = len(identifiers)
+        if max_titulos is not None:
+            identifiers = identifiers[:max_titulos]
+        diagnostics["emisiones_planificadas"] = len(identifiers)
+        diagnostics["limitado"] = len(identifiers) < diagnostics["emisiones_encontradas"]
+        def empty_result():
+            result = pd.DataFrame(columns=outcols)
+            result.attrs["diagnostics"] = dict(diagnostics)
+            return result
         if not identifiers:
             diagnostics["estado"] = "sin_emisiones"
-            return pd.DataFrame(columns=outcols)
+            return empty_result()
 
         frames = []
         root = "https://www.bvc.com.co/renta-fija-deuda-corporativa"
@@ -497,18 +705,66 @@ class BVCRentaFija:
                     f"emisiones intentadas para {target.isoformat()}; no se pudo verificar "
                     f"si hubo operaciones. Detalles: {examples}"
                 )
-            diagnostics["estado"] = "sin_operaciones"
-            return pd.DataFrame(columns=outcols)
+            diagnostics["estado"] = "limitado" if diagnostics["limitado"] else "sin_operaciones"
+            return empty_result()
 
         result = pd.concat(frames, ignore_index=True)
         if "Hora" in result.columns:
             result = result.sort_values("Hora", kind="stable", na_position="last")
         result = result.reindex(columns=outcols).reset_index(drop=True)
         diagnostics["filas"] = len(result)
-        diagnostics["estado"] = "parcial" if diagnostics["consultas_fallidas"] else "ok"
+        diagnostics["estado"] = "parcial" if diagnostics["consultas_fallidas"] else ("limitado" if diagnostics["limitado"] else "ok")
         result.attrs["diagnostics"] = dict(diagnostics)
         self.last_operations_diagnostics = diagnostics
         return result
+
+    def get_operaciones(self, fecha: Optional[FechaLike] = None, *,
+                        nemotecnico: Optional[str] = None, segmento: Optional[Segmento] = None,
+                        tipo_operacion: Optional[str] = None, max_titulos: Optional[int] = None,
+                        permitir_parcial: bool = False) -> pd.DataFrame:
+        """Consulta un día, todos los segmentos por defecto, sin límite de emisiones.
+        
+        Un límite explícito aplica por segmento. Fallos parciales requieren
+        permitir_parcial=True; el diagnóstico siempre acompaña al resultado.
+        """
+        if segmento is not None and segmento not in SEGMENTO_LABELS:
+            raise ValueError(f"Segmento inválido: {segmento}")
+        if max_titulos is not None and (isinstance(max_titulos, bool) or not isinstance(max_titulos, int) or max_titulos <= 0):
+            raise ValueError("max_titulos debe ser entero positivo o None")
+        if nemotecnico is not None and not nemotecnico.strip():
+            raise ValueError("nemotecnico vacío")
+        target = _parse_fecha(fecha) if fecha is not None else _hoy_bvc()
+        frames, coverage, failures = [], {}, []
+        for seg in ([segmento] if segmento else SEGMENTO_LABELS):
+            try:
+                frame = self.get_operaciones_dia(target, seg, max_titulos, nemotecnico=nemotecnico)
+                coverage[seg] = dict(self.last_operations_diagnostics)
+                if coverage[seg].get("consultas_fallidas"):
+                    failures.append(seg)
+                if not frame.empty:
+                    frames.append(frame)
+            except Exception as exc:
+                coverage[seg] = {**self.last_operations_diagnostics, "estado": "error", "error": str(exc)}
+                failures.append(seg)
+        result = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=OP_COLUMNS)
+        if tipo_operacion is not None:
+            def key(value):
+                return "".join(c for c in unicodedata.normalize("NFKD", str(value)).casefold() if not unicodedata.combining(c))
+            result = result.loc[result["Tipo_operacion"].map(key).eq(key(tipo_operacion))]
+        result = result.sort_values("Hora", kind="stable", na_position="last").reset_index(drop=True)
+        state = "parcial" if failures and frames else ("error" if failures else ("limitado" if any(d.get("limitado") for d in coverage.values()) else ("sin_operaciones" if result.empty else "ok")))
+        diagnostics = {"fecha": target.isoformat(), "estado": state, "segmentos": coverage,
+                       "segmentos_fallidos": failures, "filas": len(result),
+                       "nemotecnico": nemotecnico, "tipo_operacion": tipo_operacion}
+        self.last_operations_diagnostics = diagnostics
+        result.attrs["diagnostics"] = diagnostics
+        if failures and (not permitir_parcial or not frames):
+            raise BVCOperationsExtractionError(f"Extracción no verificable: {', '.join(failures)}; consulte last_operations_diagnostics")
+        return result
+
+    def get_operaciones_nemotecnico(self, nemotecnico: str, fecha: Optional[FechaLike] = None,
+                                   segmento: Optional[Segmento] = None, **kwargs) -> pd.DataFrame:
+        return self.get_operaciones(fecha, nemotecnico=nemotecnico, segmento=segmento, **kwargs)
 
     # ------------------------------------------------------------------
     # Internos
@@ -537,8 +793,10 @@ class BVCRentaFija:
     def _cache_path(self, segmento: Segmento, fecha: Optional[date]) -> Optional[Path]:
         if not self.cache_dir:
             return None
-        key = fecha.isoformat() if fecha else "hoy"
-        return self.cache_dir / f"{segmento}_{key}.parquet"
+        if fecha is None or fecha >= _hoy_bvc():
+            return None  # Never freeze the live trading session.
+        key = fecha.isoformat()
+        return self.cache_dir / f"v4_{segmento}_{key}.parquet"
 
     def _save_cache(self, path: Path, df: pd.DataFrame) -> None:
         """Escritura atómica de parquet (tmp + rename) para evitar archivos de 0 bytes."""
@@ -556,28 +814,43 @@ class BVCRentaFija:
             logger.warning("No se pudo guardar cache %s: %s", path.name, exc)
 
     @staticmethod
-    def _seleccionar_segmento(page: Page, segmento: Segmento) -> None:
-        """Selecciona el segmento exacto o cancela la extracción.
+    def _pestana_confirmada(page: Page, tab) -> bool:
+        """Prefer semantic state; only use an unambiguous active style as fallback."""
+        state = tab.get_attribute("aria-selected") or tab.get_attribute("aria-current")
+        if state is not None:
+            return state in ("true", "page")
+        def token(value):
+            return tuple(t for t in str(value or "").split()
+                         if not t.startswith(("subtab-", "Tabstyled__")))
+        styles = [token(v) for v in page.eval_on_selector_all(
+            'h3[class*="Tabstyled__StyledTitle"]', "els => els.map(e => e.className)"
+        )]
+        selected = token(tab.get_attribute("class"))
+        # Requires at least three siblings and exactly one exceptional style.
+        return bool(selected and len(styles) >= 3 and styles.count(selected) == 1
+                    and len(set(styles)) == 2
+                    and max(styles.count(s) for s in styles) == len(styles) - 1)
 
-        Nunca continúa con la pestaña actualmente abierta si el segmento pedido
-        no aparece o no se puede pulsar: eso podría etiquetar datos incorrectos.
-        """
+    @staticmethod
+    def _seleccionar_segmento(page: Page, segmento: Segmento) -> None:
         label = SEGMENTO_LABELS[segmento]
         try:
             tab = page.get_by_text(label, exact=True).first
-            if tab.count() == 0:
-                raise BVCSegmentSelectionError(
-                    f"No se encontró la pestaña BVC {label!r}; se cancela la extracción."
-                )
-            tab.click(timeout=8000)
-            page.wait_for_timeout(1500)
+            if not tab.count():
+                raise BVCSegmentSelectionError(f"No se encontró la pestaña BVC {label!r}; se cancela la extracción.")
+            if not BVCRentaFija._pestana_confirmada(page, tab):
+                tab.click(timeout=8000)
+                for _ in range(20):
+                    if BVCRentaFija._pestana_confirmada(page, tab):
+                        break
+                    page.wait_for_timeout(400)
+                else:
+                    raise BVCSegmentSelectionError(f"La pestaña BVC {label!r} no quedó activa; se cancela la extracción.")
+            page.wait_for_timeout(1200)
         except BVCSegmentSelectionError:
             raise
         except Exception as exc:
-            raise BVCSegmentSelectionError(
-                f"No se pudo seleccionar la pestaña BVC {label!r}; "
-                "se cancela la extracción para evitar mezclar segmentos."
-            ) from exc
+            raise BVCSegmentSelectionError(f"No se pudo seleccionar la pestaña BVC {label!r}; se cancela la extracción para evitar mezclar segmentos.") from exc
 
     def _fetch_one(self, segmento: Segmento, fecha: Optional[date]) -> pd.DataFrame:
         path = self._cache_path(segmento, fecha)
@@ -587,42 +860,15 @@ class BVCRentaFija:
                 return pd.read_parquet(path)
             except Exception as exc:
                 logger.warning("Cache inválido %s: %s", path.name, exc)
-        self._start()
-        assert self._browser is not None
-        page = self._context.new_page()
         try:
-            page.set_default_timeout(self.timeout)
-            page.goto(BASE_URL, wait_until="domcontentloaded")
-            page.wait_for_timeout(2000)
-            self._seleccionar_segmento(page, segmento)
-            if fecha is not None:
-                self._seleccionar_fecha(page, fecha)
-            page.wait_for_selector("table", timeout=12_000)
-            page.wait_for_timeout(1200)
-            html = page.content()
-            dfs = pd.read_html(io.StringIO(html))
-            if not dfs:
-                return pd.DataFrame()
-            df = None
-            for candidate in dfs:
-                cols = [str(c).lower() for c in candidate.columns]
-                if any("nemot" in c for c in cols):
-                    df = candidate
-                    break
-            if df is None:
-                df = max(dfs, key=lambda d: d.shape[0])
-            df = self._limpiar(df)
+            df, _ = self._read_listing(segmento, fecha)
             if path and not df.empty:
                 self._save_cache(path, df)
             return df
-        except (BVCDateSelectionError, BVCSegmentSelectionError):
-            # Never return silently when the requested date or segment was not selected.
+        except (BVCDateSelectionError, BVCSegmentSelectionError, BVCListingExtractionError):
             raise
         except Exception as exc:
-            logger.error("Error scraping %s fecha=%s: %s", segmento, fecha, exc)
-            return pd.DataFrame()
-        finally:
-            page.close()
+            raise BVCListingExtractionError(f"No se pudo verificar el listado {segmento} fecha={fecha}: {exc}") from exc
 
     def _seleccionar_fecha(self, page: Page, target: date) -> None:
         """Selecciona y verifica una fecha en el date-picker de BVC.
@@ -660,20 +906,6 @@ class BVCRentaFija:
         year_input = page.locator(year_selector).first
         month_input = page.locator(month_selector).first
         day_input = page.locator(day_selector).first
-        if year_input.count() and month_input.count() and day_input.count():
-            year_input.fill(str(target.year))
-            month_input.fill(f"{target.month:02d}")
-            day_input.fill(f"{target.day:02d}")
-            day_input.press("Tab")
-            page.wait_for_timeout(500)
-            if date_input.count() and date_input.input_value() == target.isoformat():
-                return
-            actual_value = date_input.input_value() if date_input.count() else None
-            raise BVCDateSelectionError(
-                f"BVC no confirmó la fecha {target.isoformat()} tras editar año/mes/día; "
-                f"valor actual={actual_value!r}; URL={page.url!r}"
-            )
-
         calendar_selectors = [
             "button.react-date-picker__calendar-button",
             "button[class*='calendar-button']",
@@ -687,6 +919,19 @@ class BVCRentaFija:
                 calendar_button = candidate
                 break
         if calendar_button is None:
+            if year_input.count() and month_input.count() and day_input.count():
+                year_input.fill(str(target.year))
+                month_input.fill(f"{target.month:02d}")
+                day_input.fill(f"{target.day:02d}")
+                day_input.press("Tab")
+                page.wait_for_timeout(500)
+                if date_input.count() and date_input.input_value() == target.isoformat():
+                    return
+                actual_value = date_input.input_value() if date_input.count() else None
+                raise BVCDateSelectionError(
+                    f"BVC no confirmó la fecha {target.isoformat()} tras editar año/mes/día; "
+                    f"valor actual={actual_value!r}; URL={page.url!r}"
+                )
             title = page.title()
             excerpt = re.sub(r"\s+", " ", page.locator("body").inner_text() if page.locator("body").count() else "")[:300]
             raise BVCDateSelectionError(
@@ -730,3 +975,5 @@ class BVCRentaFija:
             raise BVCDateSelectionError(f"La BVC no ofrece un día seleccionable para {target.isoformat()}")
         tile.click()
         page.wait_for_timeout(300)
+        if not date_input.count() or date_input.input_value() != target.isoformat():
+            raise BVCDateSelectionError(f"BVC no confirmó la fecha seleccionada {target.isoformat()}")

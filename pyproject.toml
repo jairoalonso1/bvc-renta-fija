@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bvc-renta-fija"
-version = "0.3.5"
+version = "0.3.6"
 description = "Librería Python para extraer datos de renta fija de la Bolsa de Valores de Colombia (BVC)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,3 +28,6 @@ Repository = "https://github.com/jairoalonso1/bvc-renta-fija"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["bvc_renta_fija*"]
+
+[tool.setuptools.package-data]
+bvc_renta_fija = ["assets/*.png"]

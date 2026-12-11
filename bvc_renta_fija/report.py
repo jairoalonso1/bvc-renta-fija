@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import unicodedata
 import html as html_lib
 from datetime import date, datetime
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import Optional, Union
 
 import pandas as pd
 
-from .client import BVCRentaFija, Segmento, SEGMENTO_LABELS, _parse_fecha
+from .client import BVCRentaFija, Segmento, SEGMENTO_LABELS, _parse_fecha, _daterange, _hoy_bvc
 
 FechaLike = Union[str, date]
 
@@ -26,11 +27,11 @@ PAGE_SIZE = 25
 
 def _find_col(df: pd.DataFrame, *keywords: str) -> Optional[str]:
     for c in df.columns:
-        cl = str(c).lower()
+        cl = "".join(x for x in unicodedata.normalize("NFKD", str(c).lower()) if not unicodedata.combining(x))
         if all(k in cl for k in keywords):
             return c
     for c in df.columns:
-        cl = str(c).lower()
+        cl = "".join(x for x in unicodedata.normalize("NFKD", str(c).lower()) if not unicodedata.combining(x))
         if any(k in cl for k in keywords):
             return c
     return None
@@ -44,9 +45,29 @@ def _normalizar_indice(value) -> str:
     except (TypeError, ValueError):
         pass
     text = str(value).strip()
-    if text.upper() in {"", "-", "NAN", "NONE", "NULL", "N/A", "NA"}:
+    if text.upper() in {"", "-", "NAN", "NONE", "NULL", "N/A", "NA", "SIN ÍNDICE", "SIN INDICE", "<NA>"}:
         return "Sin índice"
     return text.upper()
+
+
+def _txt(value) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    text = str(value)
+    return "" if text.strip().casefold() in {"nan", "none", "nat", "<na>"} else text
+
+
+def _number(value, default=0.0) -> float:
+    try:
+        n = float(value)
+        return n if math.isfinite(n) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _json(value) -> str:
+    # JSON inside an HTML script must not be able to close the script element.
+    return json.dumps(value, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 def enriquecer(df: pd.DataFrame, fecha_ref: Optional[date] = None) -> pd.DataFrame:
@@ -67,8 +88,8 @@ def enriquecer(df: pd.DataFrame, fecha_ref: Optional[date] = None) -> pd.DataFra
         out["Nemotecnico_norm"] = out[col_n].astype(str).str.upper().str.strip()
 
     def _familia(row) -> str:
-        clase = str(row.get(col_c, "") or "").upper()
-        pref = str(row.get("Prefijo", "") or "").upper()
+        clase = _txt(row.get(col_c)).upper()
+        pref = _txt(row.get("Prefijo")).upper()
         if "UVR" in clase or pref.startswith("TUVT"):
             return "TES UVR"
         if "TES" in clase or pref.startswith(("TFIT", "TCO")):
@@ -87,7 +108,7 @@ def enriquecer(df: pd.DataFrame, fecha_ref: Optional[date] = None) -> pd.DataFra
 
     out["Familia"] = out.apply(_familia, axis=1)
 
-    ref = fecha_ref or date.today()
+    ref = fecha_ref or _hoy_bvc()
 
     def _bucket(val) -> str:
         if pd.isna(val):
@@ -162,17 +183,20 @@ def enriquecer(df: pd.DataFrame, fecha_ref: Optional[date] = None) -> pd.DataFra
     out["Volumen_num"] = _num(out[col_vol]) if col_vol else 0.0
 
     # Tipo de tasa a partir de columnas del listado (si existen)
-    col_tasa = _find_col(out, "tasa")
+    col_tasa = _find_col(out, "facial")
     col_idx = _find_col(out, "indice")
     col_per = _find_col(out, "period")
     out["Indice_norm"] = out[col_idx].apply(_normalizar_indice) if col_idx else "Sin índice"
 
     def _tipo_tasa(row) -> str:
-        tasa = str(row.get(col_tasa, "") or "").strip() if col_tasa else ""
-        idx = str(row.get(col_idx, "") or "").strip() if col_idx else ""
-        per = str(row.get(col_per, "") or "").strip() if col_per else ""
-        fam = str(row.get("Familia", "") or "")
-        if idx and idx.upper() not in ("NAN", "NONE", "-", ""):
+        tasa = _txt(row.get(col_tasa)).strip() if col_tasa else ""
+        idx = _normalizar_indice(row.get(col_idx)) if col_idx else "Sin índice"
+        per = _txt(row.get(col_per)).strip() if col_per else ""
+        fam = _txt(row.get("Familia"))
+        # FS is the source code for tasa fija; preserve the original index separately.
+        if idx == "FS":
+            return "Tasa fija"
+        if idx != "Sin índice":
             return f"Indexada ({idx})"
         if tasa and tasa.upper() not in ("NAN", "NONE", "-", ""):
             try:
@@ -197,6 +221,8 @@ def _fmt_cop(x) -> str:
         x = float(x)
     except (TypeError, ValueError):
         return "—"
+    if not math.isfinite(x):
+        return "—"
     abs_x = abs(x)
     if abs_x >= 1e12:
         return f"$ {x/1e12:,.2f} B"
@@ -205,6 +231,15 @@ def _fmt_cop(x) -> str:
     if abs_x >= 1e6:
         return f"$ {x/1e6:,.1f} M"
     return f"$ {x:,.0f}"
+
+
+def _fmt_num(value) -> str:
+    # The source's Cantidad is not assumed to be a number of securities or COP.
+    try:
+        n = float(value)
+        return f"{n:,.2f}".rstrip("0").rstrip(".") if math.isfinite(n) else "—"
+    except (TypeError, ValueError):
+        return "—"
 
 
 def _agg_table(df: pd.DataFrame, by: str) -> pd.DataFrame:
@@ -249,7 +284,7 @@ def _table_html(df: pd.DataFrame, label_col: str) -> str:
     rows = []
     for _, r in df.iterrows():
         rows.append(
-            f"<tr><td>{r[label_col]}</td>"
+            f"<tr><td>{html_lib.escape(_txt(r[label_col]))}</td>"
             f"<td class=\"num\">{int(r.get('Titulos', 0))}</td>"
             f"<td class=\"num\">{_fmt_cop(r['Volumen'])}</td>"
             f"<td class=\"num\">{r.get('Participacion_%', 0):.1f}%</td></tr>"
@@ -277,21 +312,23 @@ def _detalle_rows_json(df: pd.DataFrame) -> list:
     col_n = _find_col(det, "nemot") or "Nemotecnico_norm"
     col_e = _find_col(det, "emisor") or "Emisor"
     col_v = _find_col(det, "venc") or "Bucket_vencimiento"
-    col_tasa = _find_col(det, "tasa")
+    col_tasa = _find_col(det, "facial")
     rows = []
     for _, r in det.iterrows():
         rows.append({
-            "nemotecnico": str(r.get(col_n, "") or ""),
-            "emisor": str(r.get(col_e, "") or ""),
-            "familia": str(r.get("Familia", "") or ""),
-            "vencimiento": str(r.get(col_v, "") or ""),
-            "bucket": str(r.get("Bucket_vencimiento", "") or ""),
-            "tipo_tasa": str(r.get("Tipo_tasa", "") or ""),
+            "nemotecnico": _txt(r.get(col_n)),
+            "identificador": _txt(r.get("Identificador_emision")),
+            "tipo_negociacion": _txt(r.get("Tipo_negociacion")),
+            "emisor": _txt(r.get(col_e)),
+            "familia": _txt(r.get("Familia")),
+            "vencimiento": _txt(r.get(col_v)),
+            "bucket": _txt(r.get("Bucket_vencimiento")),
+            "tipo_tasa": _txt(r.get("Tipo_tasa")),
             "indice": _normalizar_indice(r.get("Indice_norm", "")),
-            "tasa": str(r.get(col_tasa, "") or "") if col_tasa else "",
-            "cantidad": _fmt_cop(r.get("Cantidad_num", 0)),
+            "tasa": _txt(r.get(col_tasa)) if col_tasa else "",
+            "cantidad": _fmt_num(r.get("Cantidad_num", 0)),
             "volumen": _fmt_cop(r.get("Volumen_num", 0)),
-            "volumen_num": float(r.get("Volumen_num", 0) or 0),
+            "volumen_num": _number(r.get("Volumen_num", 0)),
         })
     return rows
 
@@ -302,16 +339,15 @@ def _ops_rows_json(ops: pd.DataFrame) -> list:
     rows = []
     for _, r in ops.iterrows():
         rows.append({
-            "hora": str(r.get("Hora", "") or ""),
-            "rueda": str(r.get("Rueda", "") or ""),
-            "nemotecnico": str(r.get("Nemotecnico", "") or ""),
-            "tipo_operacion": str(r.get("Tipo_operacion", "Contado") or "Contado"),
-            "precio": str(r.get("Precio", "") or ""),
-            "tasa": str(r.get("Tasa", "") or ""),
-            "cantidad": str(r.get("Cantidad", "") or ""),
-            "volumen": str(r.get("Volúmenes", r.get("Volumen", "")) or ""),
-            "procedencia": str(r.get("Procedencia", "") or ""),
-            "segmento": str(r.get("Segmento", "") or ""),
+            "hora": _txt(r.get("Hora")), "rueda": _txt(r.get("Rueda")),
+            "nemotecnico": _txt(r.get("Nemotecnico")),
+            "identificador": _txt(r.get("Identificador_emision")),
+            "fecha": _txt(r.get("Fecha")), "segmento": _txt(r.get("Segmento")),
+            "tipo_operacion": _txt(r.get("Tipo_operacion")) or "Sin clasificar",
+            "precio": _txt(r.get("Precio")), "tasa": _txt(r.get("Tasa")),
+            "cantidad": _txt(r.get("Cantidad")),
+            "volumen": _txt(r.get("Volúmenes", r.get("Volumen"))),
+            "procedencia": _txt(r.get("Procedencia")),
         })
     return rows
 
@@ -326,7 +362,7 @@ def generar_reporte_html(
     cache_dir: Optional[str | Path] = "./cache",
     top_n: int = 15,
     include_operaciones: bool = False,
-    max_titulos_ops: int = 15,
+    max_titulos_ops: Optional[int] = None,
     page_size: int = PAGE_SIZE,
 ) -> Path:
     """
@@ -334,11 +370,12 @@ def generar_reporte_html(
 
     - Tabla de **todas** las filas del listado, con paginación cada `page_size` (25).
     - Si `include_operaciones=True`, consulta Contado (Hora, Rueda, Tasa, …)
-      para hasta `max_titulos_ops` títulos (más lento).
+      para todas las emisiones por defecto; un límite es explícito y por segmento.
     """
     output_path = Path(output_path)
 
     ops = pd.DataFrame()
+    ops_status = "Operaciones no solicitadas."
     with BVCRentaFija(headless=headless, cache_dir=cache_dir) as client:
         if segmento:
             df = client._get(
@@ -357,18 +394,25 @@ def generar_reporte_html(
             titulo_seg = "Todos los segmentos"
 
         if include_operaciones and not df.empty:
-            seg_ops = segmento or "deuda_corporativa"
-            try:
-                ops = client.get_operaciones_dia(
-                    fecha=fecha,
-                    segmento=seg_ops,
-                    max_titulos=max_titulos_ops,
-                )
-            except Exception:
-                ops = pd.DataFrame()
+            dates = [_parse_fecha(fecha)] if fecha else (
+                list(_daterange(_parse_fecha(fecha_inicio), _parse_fecha(fecha_fin)))
+                if fecha_inicio and fecha_fin else [_hoy_bvc()]
+            )
+            frames, statuses = [], []
+            for day in dates:
+                try:
+                    frame = client.get_operaciones(day, segmento=segmento,
+                        max_titulos=max_titulos_ops, permitir_parcial=True)
+                    statuses.append(f"{day}: {client.last_operations_diagnostics['estado']}")
+                    frames.append(frame)
+                except Exception as exc:
+                    statuses.append(f"{day}: ERROR {exc}")
+            if frames:
+                ops = pd.concat(frames, ignore_index=True)
+            ops_status = "; ".join(statuses)
 
     ref = _parse_fecha(fecha) if fecha else (
-        _parse_fecha(fecha_fin) if fecha_fin else date.today()
+        _parse_fecha(fecha_fin) if fecha_fin else _hoy_bvc()
     )
     df = enriquecer(df, fecha_ref=ref)
 
@@ -415,6 +459,7 @@ def generar_reporte_html(
         ops=ops,
         top_n=top_n,
         page_size=page_size,
+        ops_status=ops_status,
     )
     output_path.write_text(html, encoding="utf-8")
     return output_path
@@ -425,14 +470,14 @@ def generar_reporte_corporativa(
     output_path: str | Path = "reporte_corporativa.html",
     headless: bool = True,
     cache_dir: Optional[str | Path] = "./cache",
-    max_titulos_detalle: int = 25,
+    max_titulos_detalle: int = 0,
     include_operaciones: bool = True,
-    max_titulos_ops: int = 12,
+    max_titulos_ops: Optional[int] = None,
 ) -> Path:
     """Genera el informe corporativo con análisis por índice y diagnóstico de operaciones."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    fecha = fecha or date.today().isoformat()
+    fecha = fecha or _hoy_bvc().isoformat()
 
     fichas = []
     ops = pd.DataFrame()
@@ -441,7 +486,7 @@ def generar_reporte_corporativa(
         df = client.get_deuda_corporativa(fecha=fecha)
         df = enriquecer(df, fecha_ref=_parse_fecha(fecha))
 
-        if not df.empty and "Nemotecnico_norm" in df.columns:
+        if max_titulos_detalle > 0 and not df.empty and "Nemotecnico_norm" in df.columns:
             top = (
                 df.sort_values("Volumen_num", ascending=False)["Nemotecnico_norm"]
                 .dropna()
@@ -484,13 +529,16 @@ def generar_reporte_corporativa(
                 failures = diagnostics.get("consultas_fallidas", [])
                 attempted = diagnostics.get("emisiones_consultadas", 0)
                 if not ops.empty:
+                    label = "Extracción parcial" if failures else ("Extracción limitada" if diagnostics.get("limitado") else "Extracción completada")
                     ops_status = (
-                        f"Extracción completada: {len(ops)} filas; "
+                        f"{label}: {len(ops)} filas; "
                         f"{diagnostics.get('emisiones_con_datos', 0)} emisiones con datos "
                         f"de {attempted} consultadas."
                     )
                     if failures:
                         ops_status += f" Extracción parcial: {len(failures)} consultas fallaron."
+                elif diagnostics.get("estado") == "limitado":
+                    ops_status = f"Extracción limitada: {attempted} emisiones consultadas sin operaciones; no representa todo el mercado."
                 elif diagnostics.get("estado") == "sin_emisiones":
                     ops_status = (
                         "La BVC no devolvió identificadores de emisiones para consultar "
@@ -525,8 +573,7 @@ def generar_reporte_corporativa(
             right_on="Nemotecnico",
             how="left",
         )
-        df["Tipo_tasa"] = df["Tipo_tasa_ficha"].fillna(df.get("Tipo_tasa", "No clasificado"))
-        df["Tipo_tasa"] = df["Tipo_tasa"].replace("", "No clasificado")
+        # Optional short-symbol detail is informational, not a verified issuance-level classification.
 
     html = _render_corporativa(df, ops, fecha, ops_status=ops_status)
     output_path.write_text(html, encoding="utf-8")
@@ -550,6 +597,7 @@ def _render_html(
     ops,
     top_n,
     page_size,
+    ops_status="",
 ) -> str:
     fam_l, fam_v = _chart_data(by_familia, "Familia")
     buck_l, buck_v = _chart_data(by_bucket, "Bucket_vencimiento")
@@ -558,8 +606,8 @@ def _render_html(
     em_l, em_v = _chart_data(by_emisor, em_col) if not by_emisor.empty else ([], [])
     tasa_l, tasa_v = _chart_data(by_tasa, "Tipo_tasa") if not by_tasa.empty else ([], [])
 
-    detalle_json = json.dumps(_detalle_rows_json(detalle), ensure_ascii=False)
-    ops_json = json.dumps(_ops_rows_json(ops), ensure_ascii=False)
+    detalle_json = _json(_detalle_rows_json(detalle))
+    ops_json = _json(_ops_rows_json(ops))
     generated = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     return f"""<!DOCTYPE html>
@@ -627,9 +675,9 @@ footer {{ margin-top: 2rem; color: var(--muted); font-size: 0.8rem; text-align: 
 
   <section class="kpis">
     <div class="kpi"><div class="label">Volumen negociado</div><div class="value">{_fmt_cop(vol_total)}</div></div>
-    <div class="kpi"><div class="label">Cantidad</div><div class="value">{_fmt_cop(cant_total)}</div></div>
+    <div class="kpi"><div class="label">Cantidad</div><div class="value">{_fmt_num(cant_total)}</div></div>
     <div class="kpi"><div class="label">Títulos distintos</div><div class="value">{n_titulos:,}</div></div>
-    <div class="kpi"><div class="label">Filas / operaciones</div><div class="value">{n_ops:,}</div></div>
+    <div class="kpi"><div class="label">Filas del listado</div><div class="value">{n_ops:,}</div></div>
   </section>
 
   <section class="grid">
@@ -673,14 +721,14 @@ footer {{ margin-top: 2rem; color: var(--muted); font-size: 0.8rem; text-align: 
       <p class="sub" style="margin-top:-0.5rem">Paginado de {page_size} en {page_size}. Ordenado por volumen descendente.</p>
       <div class="tabs">
         <button type="button" class="active" id="tabListado" onclick="showTab('listado')">Listado BVC</button>
-        <button type="button" id="tabOps" onclick="showTab('ops')">Operaciones Contado</button>
+        <button type="button" id="tabOps" onclick="showTab('ops')">Operaciones</button>
       </div>
       <div id="panelListado">
         <table>
           <thead>
             <tr>
-              <th>Nemotécnico</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
-              <th>Bucket</th><th>Tipo tasa</th><th>Tasa</th><th>Cantidad</th><th>Volumen</th>
+              <th>Nemotécnico</th><th>Emisión</th><th>Tipo negociación BVC</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
+              <th>Bucket</th><th>Índice</th><th>Tipo tasa</th><th>Tasa facial</th><th>Cantidad</th><th>Volumen</th>
             </tr>
           </thead>
           <tbody id="tbodyListado"></tbody>
@@ -692,11 +740,13 @@ footer {{ margin-top: 2rem; color: var(--muted); font-size: 0.8rem; text-align: 
         </div>
       </div>
       <div id="panelOps" style="display:none">
-        <p class="sub">Datos de Contado (Hora, Rueda, Tasa…) cuando se generó con <code>include_operaciones=True</code>.</p>
+        <p class="sub">{html_lib.escape(ops_status)}</p>
+        <label for="filtroTipoOps">Tipo de operación</label> <select id="filtroTipoOps"><option value="">Todas las operaciones</option></select>
+        <label for="buscarOps">Buscar NEMO/emisión</label> <input id="buscarOps" type="search" placeholder="Nemotécnico o emisión">
         <table>
           <thead>
             <tr>
-              <th>Hora</th><th>Rueda</th><th>Nemotécnico</th><th>Precio</th>
+              <th>Fecha</th><th>Hora</th><th>Tipo</th><th>Rueda</th><th>Nemotécnico</th><th>Emisión</th><th>Segmento</th><th>Precio</th>
               <th>Tasa</th><th>Cantidad</th><th>Volumen</th><th>Procedencia</th>
             </tr>
           </thead>
@@ -730,54 +780,46 @@ function showTab(which) {{
 }}
 
 const filtroTipoOps = document.getElementById('filtroTipoOps');
-[...new Set(OPS.map(r => r.tipo_operacion).filter(Boolean))]
-  .sort((a, b) => a.localeCompare(b, 'es'))
-  .forEach(tipo => {{
-    const option = document.createElement('option');
-    option.value = tipo;
-    option.textContent = tipo;
-    filtroTipoOps.appendChild(option);
-  }});
-filtroTipoOps.addEventListener('change', () => {{ pageO = 0; renderOps(); }});
-
+const buscarOps = document.getElementById('buscarOps');
+function esc(value) {{
+  const node = document.createElement('span');
+  node.textContent = value == null ? '' : String(value);
+  return node.innerHTML;
+}}
+for (const tipo of [...new Set(OPS.map(r => r.tipo_operacion).filter(Boolean))].sort((a,b) => a.localeCompare(b,'es'))) {{
+  const option = document.createElement('option');
+  option.value = tipo; option.textContent = tipo; filtroTipoOps.appendChild(option);
+}}
+filtroTipoOps.addEventListener('change', () => {{ pageO=0; renderOps(); }});
+buscarOps.addEventListener('input', () => {{ pageO=0; renderOps(); }});
+function td(value) {{ return '<td>'+esc(value)+'</td>'; }}
 function renderListado() {{
+  pageL = Math.min(pageL, Math.max(0, Math.ceil(DETALLE.length/PAGE)-1));
   const start = pageL * PAGE;
   const slice = DETALLE.slice(start, start + PAGE);
   document.getElementById('tbodyListado').innerHTML = slice.map(r =>
-    '<tr><td><code>' + r.nemotecnico + '</code></td><td>' + r.emisor + '</td><td>' + r.familia +
-    '</td><td>' + r.vencimiento + '</td><td>' + r.bucket + '</td><td>' + r.indice + '</td><td>' +
-    r.tipo_tasa + '</td><td class="num">' + r.cantidad + '</td><td class="num">' + r.volumen +
-    '</td></tr>'
-  ).join('') || '<tr><td colspan="9">Sin datos</td></tr>';
+    '<tr>'+[r.nemotecnico,r.identificador,r.tipo_negociacion,r.emisor,r.familia,r.vencimiento,r.bucket,r.indice,r.tipo_tasa,r.tasa,r.cantidad,r.volumen].map(td).join('')+'</tr>'
+  ).join('') || '<tr><td colspan="12">Sin datos</td></tr>';
   const total = DETALLE.length;
-  document.getElementById('infoListado').textContent = total
-    ? 'Filas ' + (start + 1) + '–' + Math.min(start + PAGE, total) + ' de ' + total
-    : 'Sin datos';
-  document.getElementById('prevL').disabled = pageL <= 0;
-  document.getElementById('nextL').disabled = start + PAGE >= total;
+  document.getElementById('infoListado').textContent = total ? 'Filas '+(start+1)+'–'+Math.min(start+PAGE,total)+' de '+total : 'Sin datos';
+  document.getElementById('prevListado').disabled = pageL <= 0;
+  document.getElementById('nextListado').disabled = start+PAGE >= total;
 }}
 function renderOps() {{
-  const filtro = filtroTipoOps.value;
-  const filtradas = filtro ? OPS.filter(r => r.tipo_operacion === filtro) : OPS;
-  const pages = Math.max(1, Math.ceil(filtradas.length / PAGE));
-  pageO = Math.min(pageO, pages - 1);
-  const start = pageO * PAGE;
-  const slice = filtradas.slice(start, start + PAGE);
-  document.getElementById('tbodyOps').innerHTML = slice.map(r =>
-    '<tr><td>' + r.hora + '</td><td>' + r.tipo_operacion + '</td><td>' + r.rueda +
-    '</td><td><code>' + r.nemotecnico + '</code></td><td class="num">' + r.precio +
-    '</td><td class="num">' + r.tasa + '</td><td class="num">' + r.cantidad +
-    '</td><td class="num">' + r.volumen + '</td><td>' + r.procedencia + '</td></tr>'
-  ).join('') || '<tr><td colspan="9">No hay operaciones para este filtro en el reporte</td></tr>';
-  const total = filtradas.length;
-  document.getElementById('infoOps').textContent = total
-    ? 'Ops ' + (start + 1) + '–' + Math.min(start + PAGE, total) + ' de ' + total + (filtro ? ' · ' + filtro : '')
-    : (OPS.length ? 'No hay operaciones para este tipo' : 'BVC no devolvió operaciones');
-  document.getElementById('prevO').disabled = pageO <= 0;
-  document.getElementById('nextO').disabled = start + PAGE >= total;
+  const tipo = filtroTipoOps.value;
+  const q = buscarOps.value.trim().toUpperCase();
+  const rows = OPS.filter(r => (!tipo || r.tipo_operacion===tipo) && (!q || (r.nemotecnico+' '+r.identificador).toUpperCase().includes(q)));
+  pageO = Math.min(pageO, Math.max(0, Math.ceil(rows.length/PAGE)-1));
+  const start = pageO*PAGE, total = rows.length;
+  document.getElementById('tbodyOps').innerHTML = rows.slice(start,start+PAGE).map(r =>
+    '<tr>'+[r.fecha,r.hora,r.tipo_operacion,r.rueda,r.nemotecnico,r.identificador,r.segmento,r.precio,r.tasa,r.cantidad,r.volumen,r.procedencia].map(td).join('')+'</tr>'
+  ).join('') || '<tr><td colspan="12">Sin filas para mostrar; consulte el diagnóstico de cobertura.</td></tr>';
+  document.getElementById('infoOps').textContent = total ? 'Ops '+(start+1)+'–'+Math.min(start+PAGE,total)+' de '+total : 'Sin filas';
+  document.getElementById('prevOps').disabled = pageO<=0;
+  document.getElementById('nextOps').disabled = start+PAGE>=total;
 }}
-function pageListado(d) {{ pageL = Math.max(0, pageL + d); renderListado(); }}
-function pageOps(d) {{ pageO = Math.max(0, pageO + d); renderOps(); }}
+function pageListado(d) {{ pageL=Math.max(0,pageL+d); renderListado(); }}
+function pageOps(d) {{ pageO=Math.max(0,pageO+d); renderOps(); }}
 
 renderListado();
 renderOps();
@@ -861,7 +903,7 @@ def _render_corporativa(df: pd.DataFrame, ops: pd.DataFrame, fecha, ops_status: 
         bubbles.append({
             "x": float(r["Anios_vencimiento"]) if pd.notna(r.get("Anios_vencimiento")) else None,
             "y": round(float(r.get("Volumen_num", 0) or 0) / 1e9, 3),
-            "size": max(8, min(60, math.sqrt(max(float(r.get("Cantidad_num", 0) or 0), 0) / 1e9) * 4)),
+            "size": max(8, min(60, math.sqrt(max(_number(r.get("Cantidad_num", 0)), 0) / 1e9) * 4)),
             "nemo": str(r.get("Nemotecnico_norm", "")),
             "tipo": str(r.get("Tipo_tasa", "")),
             "emisor": str(r.get(_find_col(df, "emisor") or "Emisor", r.get("Emisor", ""))),
@@ -883,8 +925,8 @@ def _render_corporativa(df: pd.DataFrame, ops: pd.DataFrame, fecha, ops_status: 
     index_values = [round(float(v) / 1e9, 3) for v in by_indice["Volumen"].tolist()] if not by_indice.empty else []
     index_table = _table_html(by_indice, "Indice_norm") if not by_indice.empty else '<tr><td colspan="4">Sin datos de índice</td></tr>'
 
-    detalle_json = json.dumps(_detalle_rows_json(df), ensure_ascii=False)
-    ops_json = json.dumps(_ops_rows_json(ops), ensure_ascii=False)
+    detalle_json = _json(_detalle_rows_json(df))
+    ops_json = _json(_ops_rows_json(ops))
 
     return f"""<!DOCTYPE html>
 <html lang="es">
@@ -961,15 +1003,15 @@ footer {{ text-align:center; color:var(--muted); font-size:0.8rem; margin-top:1.
     <h2>Listado completo (paginado cada 25)</h2>
     <table>
       <thead><tr>
-        <th>Nemotécnico</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
-        <th>Bucket</th><th>Índice</th><th>Tipo tasa</th><th>Cantidad</th><th>Volumen</th>
+        <th>Nemotécnico</th><th>Emisión</th><th>Tipo negociación BVC</th><th>Emisor</th><th>Familia</th><th>Vencimiento</th>
+        <th>Bucket</th><th>Índice</th><th>Tipo tasa</th><th>Tasa facial</th><th>Cantidad</th><th>Volumen</th>
       </tr></thead>
       <tbody id="tbodyListado"></tbody>
     </table>
     <div class="pager">
       <span class="info" id="infoListado"></span>
-      <button type="button" onclick="pageListado(-1)" id="prevL">Anterior</button>
-      <button type="button" onclick="pageListado(1)" id="nextL">Siguiente</button>
+      <button type="button" onclick="pageListado(-1)" id="prevListado">Anterior</button>
+      <button type="button" onclick="pageListado(1)" id="nextListado">Siguiente</button>
     </div>
   </div>
 
@@ -979,18 +1021,19 @@ footer {{ text-align:center; color:var(--muted); font-size:0.8rem; margin-top:1.
     <div class="ops-controls">
       <label for="filtroTipoOps">Tipo de operación</label>
       <select id="filtroTipoOps"><option value="">Todas las operaciones</option></select>
+      <label for="buscarOps">Buscar NEMO/emisión</label> <input id="buscarOps" type="search" placeholder="Nemotécnico o emisión">
     </div>
     <table>
       <thead><tr>
-        <th>Hora</th><th>Tipo de operación</th><th>Rueda</th><th>Nemotécnico</th><th>Precio</th>
+        <th>Fecha</th><th>Hora</th><th>Tipo de operación</th><th>Rueda</th><th>Nemotécnico</th><th>Emisión</th><th>Segmento</th><th>Precio</th>
         <th>Tasa</th><th>Cantidad</th><th>Volumen</th><th>Procedencia</th>
       </tr></thead>
       <tbody id="tbodyOps"></tbody>
     </table>
     <div class="pager">
       <span class="info" id="infoOps"></span>
-      <button type="button" onclick="pageOps(-1)" id="prevO">Anterior</button>
-      <button type="button" onclick="pageOps(1)" id="nextO">Siguiente</button>
+      <button type="button" onclick="pageOps(-1)" id="prevOps">Anterior</button>
+      <button type="button" onclick="pageOps(1)" id="nextOps">Siguiente</button>
     </div>
   </div>
 
@@ -1003,12 +1046,12 @@ const DETALLE = {detalle_json};
 const OPS = {ops_json};
 let pageL = 0, pageO = 0;
 
-const buckets = {json.dumps(buckets, ensure_ascii=False)};
-const series = {json.dumps(series, ensure_ascii=False)};
-const indexLabels = {json.dumps(index_labels, ensure_ascii=False)};
+const buckets = {_json(buckets)};
+const series = {_json(series)};
+const indexLabels = {_json(index_labels)};
 const indexValues = {json.dumps(index_values)};
-const bubbles = {json.dumps(bubbles, ensure_ascii=False)};
-const topLabels = {json.dumps(top_labels, ensure_ascii=False)};
+const bubbles = {_json(bubbles)};
+const topLabels = {_json(top_labels)};
 const topVals = {json.dumps(top_vals)};
 
 const palette = ['#38bdf8','#a78bfa','#34d399','#fbbf24','#f472b6','#60a5fa','#c084fc','#2dd4bf','#fb923c','#e879f9','#94a3b8'];
@@ -1079,39 +1122,48 @@ Plotly.newPlot('chartTop', [{{
   yaxis: {{ gridcolor: '#1f2937' }}
 }}, {{responsive: true, displayModeBar: false}});
 
+const filtroTipoOps = document.getElementById('filtroTipoOps');
+const buscarOps = document.getElementById('buscarOps');
+function esc(value) {{
+  const node = document.createElement('span');
+  node.textContent = value == null ? '' : String(value);
+  return node.innerHTML;
+}}
+for (const tipo of [...new Set(OPS.map(r => r.tipo_operacion).filter(Boolean))].sort((a,b) => a.localeCompare(b,'es'))) {{
+  const option = document.createElement('option');
+  option.value = tipo; option.textContent = tipo; filtroTipoOps.appendChild(option);
+}}
+filtroTipoOps.addEventListener('change', () => {{ pageO=0; renderOps(); }});
+buscarOps.addEventListener('input', () => {{ pageO=0; renderOps(); }});
+function td(value) {{ return '<td>'+esc(value)+'</td>'; }}
 function renderListado() {{
+  pageL = Math.min(pageL, Math.max(0, Math.ceil(DETALLE.length/PAGE)-1));
   const start = pageL * PAGE;
   const slice = DETALLE.slice(start, start + PAGE);
-  document.getElementById('tbodyListado').innerHTML = slice.map(r => `<tr>
-    <td><code>${{r.nemotecnico}}</code></td><td>${{r.emisor}}</td><td>${{r.familia}}</td>
-    <td>${{r.vencimiento}}</td><td>${{r.bucket}}</td><td>${{r.tipo_tasa}}</td>
-    <td class="num">${{r.cantidad}}</td><td class="num">${{r.volumen}}</td>
-  </tr>`).join('') || '<tr><td colspan="8">Sin datos</td></tr>';
+  document.getElementById('tbodyListado').innerHTML = slice.map(r =>
+    '<tr>'+[r.nemotecnico,r.identificador,r.tipo_negociacion,r.emisor,r.familia,r.vencimiento,r.bucket,r.indice,r.tipo_tasa,r.tasa,r.cantidad,r.volumen].map(td).join('')+'</tr>'
+  ).join('') || '<tr><td colspan="12">Sin datos</td></tr>';
   const total = DETALLE.length;
-  document.getElementById('infoListado').textContent = total
-    ? `Filas ${{start+1}}–${{Math.min(start+PAGE,total)}} de ${{total}}`
-    : 'Sin datos';
-  document.getElementById('prevL').disabled = pageL <= 0;
-  document.getElementById('nextL').disabled = start + PAGE >= total;
+  document.getElementById('infoListado').textContent = total ? 'Filas '+(start+1)+'–'+Math.min(start+PAGE,total)+' de '+total : 'Sin datos';
+  document.getElementById('prevListado').disabled = pageL <= 0;
+  document.getElementById('nextListado').disabled = start+PAGE >= total;
 }}
 function renderOps() {{
-  const start = pageO * PAGE;
-  const slice = OPS.slice(start, start + PAGE);
-  document.getElementById('tbodyOps').innerHTML = slice.map(r => `<tr>
-    <td>${{r.hora}}</td><td>${{r.rueda}}</td><td><code>${{r.nemotecnico}}</code></td>
-    <td class="num">${{r.precio}}</td><td class="num">${{r.tasa}}</td>
-    <td class="num">${{r.cantidad}}</td><td class="num">${{r.volumen}}</td>
-    <td>${{r.procedencia}}</td>
-  </tr>`).join('') || '<tr><td colspan="8">Sin operaciones Contado en este reporte</td></tr>';
-  const total = OPS.length;
-  document.getElementById('infoOps').textContent = total
-    ? `Ops ${{start+1}}–${{Math.min(start+PAGE,total)}} de ${{total}}`
-    : 'Sin operaciones Contado';
-  document.getElementById('prevO').disabled = pageO <= 0;
-  document.getElementById('nextO').disabled = start + PAGE >= total;
+  const tipo = filtroTipoOps.value;
+  const q = buscarOps.value.trim().toUpperCase();
+  const rows = OPS.filter(r => (!tipo || r.tipo_operacion===tipo) && (!q || (r.nemotecnico+' '+r.identificador).toUpperCase().includes(q)));
+  pageO = Math.min(pageO, Math.max(0, Math.ceil(rows.length/PAGE)-1));
+  const start = pageO*PAGE, total = rows.length;
+  document.getElementById('tbodyOps').innerHTML = rows.slice(start,start+PAGE).map(r =>
+    '<tr>'+[r.fecha,r.hora,r.tipo_operacion,r.rueda,r.nemotecnico,r.identificador,r.segmento,r.precio,r.tasa,r.cantidad,r.volumen,r.procedencia].map(td).join('')+'</tr>'
+  ).join('') || '<tr><td colspan="12">Sin filas para mostrar; consulte el diagnóstico de cobertura.</td></tr>';
+  document.getElementById('infoOps').textContent = total ? 'Ops '+(start+1)+'–'+Math.min(start+PAGE,total)+' de '+total : 'Sin filas';
+  document.getElementById('prevOps').disabled = pageO<=0;
+  document.getElementById('nextOps').disabled = start+PAGE>=total;
 }}
-function pageListado(d) {{ pageL = Math.max(0, pageL + d); renderListado(); }}
-function pageOps(d) {{ pageO = Math.max(0, pageO + d); renderOps(); }}
+function pageListado(d) {{ pageL=Math.max(0,pageL+d); renderListado(); }}
+function pageOps(d) {{ pageO=Math.max(0,pageO+d); renderOps(); }}
+
 renderListado(); renderOps();
 </script>
 </body>

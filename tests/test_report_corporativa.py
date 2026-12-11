@@ -91,3 +91,53 @@ def test_normaliza_pestanas_actuales_de_bvc_y_mantiene_simultaneo_legacy():
     )
     assert list(df["Tipo_operacion"]) == ["Contado", "Simultaneo", "Repo", "TTV"]
     assert set(df["Nemotecnico"]) == {"CDTBOCS0V"}
+
+
+def test_report_serialization_preserves_na_and_zero():
+    from bvc_renta_fija.report import _ops_rows_json, _normalizar_indice, _fmt_num
+    row = _ops_rows_json(pd.DataFrame([{"Precio": 0, "Tasa": pd.NA, "Tipo_operacion": None}]))[0]
+    assert row["precio"] == "0"
+    assert row["tasa"] == ""
+    assert row["tipo_operacion"] == "Sin clasificar"
+    assert _normalizar_indice("Sin índice") == "Sin índice"
+    assert "$" not in _fmt_num(1000)
+
+
+def test_cleaning_duplicate_columns_and_messages():
+    df = pd.DataFrame([[" NEMO\u00a0", " x ", " y "],
+                       ["No tenemos movimientos en el mercado", None, None]],
+                      columns=["Nemotécnico", "Col", "Col"])
+    result = BVCRentaFija._limpiar(df)
+    assert list(result.columns) == ["Nemotécnico", "Col", "Col_1"]
+    assert result.iloc[0, 0] == "NEMO"
+    assert len(result) == 1
+
+
+def test_full_emission_id_and_invalid_payload():
+    payload = {"data": {"tab": {"contado": [{"time": "12:00", "volume": 123}]}}}
+    result = BVCRentaFija._normalizar_operaciones_api(payload, "CDT-ABC", date(2026, 10, 26), "deuda_corporativa")
+    assert result.iloc[0]["Identificador_emision"] == "CDT-ABC"
+    with pytest.raises(BVCOperationsExtractionError):
+        BVCRentaFija._normalizar_operaciones_api({"message": "error"}, "CDT", date(2026, 10, 26), "deuda_corporativa")
+
+
+def test_nemo_queries_all_matching_emissions_and_limit_diagnostics(monkeypatch):
+    client = BVCRentaFija()
+    monkeypatch.setattr(client, "_get_identificadores_emision", lambda *a: ["CDT-A", "CDT-B", "OTHER-C"])
+    queried = []
+    def query(symbol, fecha, segmento, **kwargs):
+        queried.append(symbol)
+        return client._normalizar_operaciones_api({"data": {"tab": {"repo": [{"time": "10:00", "volume": 1}]}}}, symbol, fecha, segmento)
+    monkeypatch.setattr(client, "get_operaciones_titulo", query)
+    result = client.get_operaciones("2026-10-26", nemotecnico="CDT", segmento="deuda_corporativa")
+    assert queried == ["CDT-A", "CDT-B"]
+    assert list(result.Identificador_emision) == queried
+    result = client.get_operaciones_dia("2026-10-26", max_titulos=1)
+    assert result.attrs["diagnostics"]["emisiones_encontradas"] == 3
+    assert result.attrs["diagnostics"]["estado"] == "limitado"
+
+
+def test_unknown_operation_metadata_not_counted():
+    payload = {"data": {"tab": {"metadata": [{"foo": 1}], "nuevo": [{"time": "10:00", "volume": 1}]}}}
+    df = BVCRentaFija._normalizar_operaciones_api(payload, "CDT-A", date(2026, 10, 26), "deuda_corporativa")
+    assert list(df.Tipo_operacion) == ["nuevo"]
