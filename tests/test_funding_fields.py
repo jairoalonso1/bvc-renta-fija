@@ -1,0 +1,45 @@
+from datetime import date
+import pandas as pd
+import pytest
+from bvc_renta_fija.client import BVCRentaFija
+from bvc_renta_fija.funding_fields import reconcile_visible_funding
+from bvc_renta_fija.funding import conciliar_financiacion, curva_simultaneas
+from test_funding import frames, DAY, CORP
+
+# Observed source headings and rows, TFIT16300632, 2026-12-11.
+HEADER = ["Hora","Punta","Fecha de cumplimiento","Nemotécnico","Rueda","Precio","Tasa de interés","Cantidad","Volúmenes","Plazo en días","Procedencia"]
+ROWS = [HEADER,
+    ["11:09","Salida","2026-12-11","TFIT16300632","ASCR","76.586","12","10,000,000,000.00","7,973,120,000.00","10","Transaccional"],
+    ["11:09","Regreso","2026-12-21","TFIT16300632","ASCR","76.586","12","10,000,000,000.00","7,997,914,176.00","10","Transaccional"]]
+
+def sample():
+    payload = {"data":{"tab":{"simultaneo":[dict(time="11:09", board="ASCR", price=76.586, quantity=10000000000, volume=v, origin={"es":"Transaccional"}) for v in (7997914176,7973120000)]}}}
+    return BVCRentaFija._normalizar_operaciones_api(payload,"TFIT16300632",date.fromisoformat(DAY),"deuda_publica_segmento_publico")
+
+def test_explicit_fields_match_independent_of_order():
+    out = reconcile_visible_funding(sample(), ROWS, fecha=date.fromisoformat(DAY), symbol="TFIT16300632")
+    assert list(out.Punta)==["Regreso","Salida"]
+    assert list(out.Tasa_interes)==[12,12]
+    assert list(out.Plazo_dias)==[10,10]
+    assert out.Tasa.isna().all()
+    from bvc_renta_fija.cdt_rates import conciliar_tasas_cdt
+    enriched = conciliar_tasas_cdt(pd.DataFrame(),out)
+    assert list(enriched.Tasa_negociacion)==[12,12]
+
+def test_source_mismatch_fails_closed():
+    with pytest.raises(ValueError, match="no concilian"):
+        reconcile_visible_funding(sample(), ROWS[:2], fecha=date.fromisoformat(DAY), symbol="TFIT16300632")
+
+def test_curve_respects_explicit_exit_and_weight():
+    l,o=frames()
+    o["Punta"]=["Salida","Regreso","Salida","Regreso"]
+    o["Tasa_interes"]=[11,11,13,13]
+    o["Plazo_dias"]=[3,3,3,3]
+    o["Volúmenes"]=[80,82,100,102]
+    f=conciliar_financiacion(l,o,fecha=DAY,segmento=CORP)
+    assert f.iloc[0].Metodo=="Puntas explícitas BVC"
+    c=curva_simultaneas(o,f).iloc[0]
+    assert c.Operaciones==2 and c.Volumen_salida==180
+    assert float(c.Tasa_ponderada)==pytest.approx((80*11+100*13)/180)
+    o.loc[0,"Tasa_interes"]=None
+    assert curva_simultaneas(o,f).empty
