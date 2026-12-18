@@ -64,8 +64,10 @@ SEGMENTO_LABELS = {
 
 FechaLike = Union[str, date]
 
+from .funding_fields import FIELDS as FUNDING_FIELDS, reconcile_visible_funding
+
 OP_COLUMNS = ["Hora", "Rueda", "Precio", "Tasa", "Cantidad", "Volúmenes", "Procedencia",
-              "Tipo_operacion", "Nemotecnico", "Fecha", "Segmento", "Fuente_datos", "Identificador_emision"]
+              "Tipo_operacion", "Nemotecnico", "Fecha", "Segmento", "Fuente_datos", "Identificador_emision", *FUNDING_FIELDS]
 
 
 def _hoy_bvc() -> date:
@@ -342,6 +344,25 @@ class BVCRentaFija:
                 })
         return pd.DataFrame(normalized, columns=OP_COLUMNS)
 
+    def _enriquecer_simultaneas(self, page, frame, target, symbol):
+        if not frame["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN").any():
+            return frame
+        try:
+            self._seleccionar_fecha(page, target)
+            heading = page.locator('[id="accordion__heading-Simultánea"]')
+            heading.wait_for(state="visible", timeout=self.timeout)
+            if heading.get_attribute("aria-expanded") != "true":
+                heading.click()
+            table = page.locator("table").filter(has_text="Plazo en días").filter(has_text="Tasa de interés")
+            table.wait_for(state="visible", timeout=self.timeout)
+            rows = table.locator("tr").evaluate_all(
+                "(rows) => rows.map(r => Array.from(r.querySelectorAll('th,td')).map(c => c.innerText.trim()))")
+            return reconcile_visible_funding(frame, rows, fecha=target, symbol=symbol)
+        except Exception as exc:
+            # Keep the verified API rows; do not invent missing funding fields.
+            logger.warning("Campos de simultáneas no conciliados para %s %s: %s", symbol, target, exc)
+            return frame
+
     @staticmethod
     def _consulta_privada_frontend(url: str, target: date, symbol: str) -> str:
         """Reutiliza los filtros reales D2D del frontend; no deduce operaciones de otro segmento."""
@@ -456,7 +477,7 @@ class BVCRentaFija:
                             f"detalle no verificable para {symbol} {target.isoformat()}"
                         )
                     result = response.json()
-                    return self._normalizar_operaciones_api(result, symbol, target, segmento)[outcols]
+                    return self._enriquecer_simultaneas(page, self._normalizar_operaciones_api(result, symbol, target, segmento), target, symbol)[outcols]
                 # If the picker does not generate a request, preserve its verified filters.
                 query = self._consulta_privada_frontend(captured.get("url", ""), target, symbol)
                 logger.info("Filtros D2D verificados: %s", sorted(parse_qs(query)))
@@ -484,7 +505,7 @@ class BVCRentaFija:
                 }""",
                 {"query": query, "k": captured["k"]},
             )
-            return self._normalizar_operaciones_api(result, symbol, target, segmento)[outcols]
+            return self._enriquecer_simultaneas(page, self._normalizar_operaciones_api(result, symbol, target, segmento), target, symbol)[outcols]
         finally:
             page.close()
 
@@ -713,6 +734,9 @@ class BVCRentaFija:
             result = result.sort_values("Hora", kind="stable", na_position="last")
         result = result.reindex(columns=outcols).reset_index(drop=True)
         diagnostics["filas"] = len(result)
+        sim = result.loc[result["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN")]
+        diagnostics["filas_simultaneas"] = len(sim)
+        diagnostics["filas_simultaneas_campos_verificados"] = int(sim[FUNDING_FIELDS].notna().all(axis=1).sum())
         diagnostics["estado"] = "parcial" if diagnostics["consultas_fallidas"] else ("limitado" if diagnostics["limitado"] else "ok")
         result.attrs["diagnostics"] = dict(diagnostics)
         self.last_operations_diagnostics = diagnostics
@@ -977,3 +1001,4 @@ class BVCRentaFija:
         page.wait_for_timeout(300)
         if not date_input.count() or date_input.input_value() != target.isoformat():
             raise BVCDateSelectionError(f"BVC no confirmó la fecha seleccionada {target.isoformat()}")
+
