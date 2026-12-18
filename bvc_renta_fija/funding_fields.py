@@ -1,0 +1,72 @@
+"""Reconcile explicit funding fields from BVC's rendered operations table."""
+from collections import defaultdict, Counter
+from datetime import date
+from decimal import Decimal
+import unicodedata
+
+FIELDS = ["Punta", "Fecha_cumplimiento", "Tasa_interes", "Plazo_dias"]
+HEADERS = ["hora", "punta", "fecha de cumplimiento", "nemotecnico", "rueda",
+           "precio", "tasa de interes", "cantidad", "volumenes", "plazo en dias", "procedencia"]
+
+
+def _label(value):
+    return "".join(c for c in unicodedata.normalize("NFKD", str(value).strip().casefold())
+                   if not unicodedata.combining(c))
+
+
+def _number(value):
+    # BVC's visible format uses decimal dot and thousands comma.
+    v = Decimal(str(value).strip().replace(",", ""))
+    if not v.is_finite():
+        raise ValueError("Non-finite numeric value")
+    return v
+
+
+def _key(values):
+    visit = list(values)
+    return (str(visit[0]).strip(), str(visit[1]).strip().upper(),
+            *(_number(v) for v in visit[2:5]), _label(visit[5]))
+
+
+def reconcile_visible_funding(frame, rows, *, fecha, symbol):
+    """Exact multiset match; never assign conflicting data to identical API rows.
+
+    The source UI determines rates, terms and legs; never infer a rate or side
+    from price or row ordering. A failed reconciliation leaves data missing.
+    """
+    out = frame.copy()
+    for field in FIELDS:
+        if field not in out:
+            out[field] = None
+        out[field] = out[field].astype(object)
+    subset = out.loc[out["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN")]
+    if subset.empty:
+        return out
+    if not rows or [_label(v) for v in rows[0]] != HEADERS:
+        raise ValueError("Encabezados de simultáneas BVC no verificados")
+    api, ui = defaultdict(list), defaultdict(list)
+    for idx, r in subset.iterrows():
+        api[_key([r["Hora"],r["Rueda"],r["Precio"],r["Cantidad"],r["Volúmenes"],r["Procedencia"]])].append(idx)
+    for row in rows[1:]:
+        if len(row) != len(HEADERS):
+            raise ValueError("Fila BVC de simultáneas incompleta")
+        h, side, settlement, nemo, board, price, rate, qty, volume, term, origin = row
+        if nemo.strip().upper() != symbol.split("-", 1)[0].upper():
+            raise ValueError("Nemotécnico BVC diferente")
+        day = date.fromisoformat(settlement.strip())
+        rate, term = _number(rate), _number(term)
+        side = side.strip().title()
+        if side not in {"Salida", "Regreso"} or term <= 0 or term != int(term):
+            raise ValueError("Punta o plazo de BVC inválido")
+        if day < fecha:
+            raise ValueError("Fecha de cumplimiento anterior a la jornada")
+        ui[_key([h,board,price,qty,volume,origin])].append((side,day.isoformat(),float(rate),int(term)))
+    if Counter({k:len(v) for k,v in api.items()}) != Counter({k:len(v) for k,v in ui.items()}):
+        raise ValueError("La tabla visible y la API no concilian exactamente")
+    for key, indices in api.items():
+        values = ui[key]
+        if len(set(values)) != 1:
+            raise ValueError("Puntas indistinguibles en API con datos visibles distintos")
+        for idx in indices:
+            out.loc[idx,FIELDS] = list(values[0])
+    return out
