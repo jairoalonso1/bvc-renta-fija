@@ -106,12 +106,13 @@ def _daterange(inicio: date, fin: date):
 class BVCRentaFija:
     """Cliente de alto nivel para consultar renta fija BVC."""
 
-    def __init__(self, headless: bool = True, timeout: int = 30_000, cache_dir: Optional[str | Path] = None, *, funding_timeout: int = 8000, reuse_historical: bool = True):
+    def __init__(self, headless: bool = True, timeout: int = 30_000, cache_dir: Optional[str | Path] = None, *, funding_timeout: Optional[int] = None, reuse_historical: bool = True):
         self.headless = headless
         self.timeout = timeout
-        if not isinstance(funding_timeout, int) or isinstance(funding_timeout, bool) or funding_timeout <= 0:
+        if funding_timeout is not None and (not isinstance(funding_timeout, int) or isinstance(funding_timeout, bool) or funding_timeout <= 0):
             raise ValueError("funding_timeout debe ser un entero positivo en milisegundos")
-        self.funding_timeout = min(timeout, funding_timeout)
+        self._funding_timeout_explicit = funding_timeout is not None
+        self.funding_timeout = min(timeout, funding_timeout if funding_timeout is not None else 8000)
         self.reuse_historical = reuse_historical
         # Per-client snapshots only; close() clears them. Set False for independent validation.
         self._listing_snapshots = OrderedDict()
@@ -356,6 +357,14 @@ class BVCRentaFija:
                 })
         return pd.DataFrame(normalized, columns=OP_COLUMNS)
 
+    def _funding_wait_budget(self, segmento):
+        # The live TES page sometimes needs more time to hydrate. The savings
+        # in corporate debt must not reduce coverage in this smaller segment.
+        if not self._funding_timeout_explicit and segmento in (
+                "deuda_publica_segmento_publico", "deuda_publica_segmento_privado"):
+            return min(self.timeout, 30000)
+        return self.funding_timeout
+
     def _enriquecer_simultaneas(self, page, frame, target, symbol):
         if not frame["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN").any():
             return frame
@@ -363,7 +372,7 @@ class BVCRentaFija:
         stage = "fecha"
         try:
             self._seleccionar_fecha(page, target)
-            deadline = monotonic() + self.funding_timeout / 1000
+            deadline = monotonic() + self._funding_wait_budget(frame["Segmento"].iloc[0]) / 1000
             def remaining():
                 return max(1, int((deadline - monotonic()) * 1000))
             stage = "tabla/encabezado"
