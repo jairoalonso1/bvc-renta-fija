@@ -63,3 +63,12 @@ def test_error_for_uncertain_emission_is_not_zero(monkeypatch):
         c.get_operaciones_dia(DAY, SEG)
     assert c.last_operations_diagnostics["estado"] == "error"
     assert c.last_operations_diagnostics["emisiones_omitidas_cero"] == 1
+
+
+def test_timeout_preserves_public_segment_coverage():
+    default = BVCRentaFija()
+    assert default._funding_wait_budget("deuda_corporativa") == 8000
+    assert default._funding_wait_budget("deuda_publica_segmento_publico") == 30000
+    assert default._funding_wait_budget("deuda_publica_segmento_privado") == 30000
+    assert BVCRentaFija(funding_timeout=9000)._funding_wait_budget(SEG) == 9000
+    assert BVCRentaFija(timeout=5000)._funding_wait_budget(SEG) == 5000
