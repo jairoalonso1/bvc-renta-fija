@@ -8,6 +8,7 @@ from .report import generar_reporte_html, enriquecer, generar_reporte_corporativ
 from .market_reports import generar_reporte_operaciones_dia, generar_reporte_cierres_tes
 from .tes_curves import calcular_curvas_tes
 from .cdt_rates import conciliar_tasas_cdt
+from .funding import conciliar_financiacion
 
-__version__ = "0.3.8"
-__all__ = ["BVCRentaFija", "BVCOperationsExtractionError", "generar_reporte_html", "enriquecer", "generar_reporte_corporativa", "generar_reporte_operaciones_dia", "generar_reporte_cierres_tes", "calcular_curvas_tes", "conciliar_tasas_cdt"]
+__version__ = "0.3.9"
+__all__ = ["BVCRentaFija", "BVCOperationsExtractionError", "generar_reporte_html", "enriquecer", "generar_reporte_corporativa", "generar_reporte_operaciones_dia", "generar_reporte_cierres_tes", "calcular_curvas_tes", "conciliar_tasas_cdt", "conciliar_financiacion"]

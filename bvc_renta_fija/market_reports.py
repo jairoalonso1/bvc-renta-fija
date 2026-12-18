@@ -16,6 +16,7 @@ import pandas as pd
 
 from .market_template import TEMPLATE
 from .cdt_rates import conciliar_tasas_cdt
+from .funding import conciliar_financiacion
 from .tes_curves import SEGMENT as TES_SEGMENT, render_curves
 
 SEGMENTS = {"deuda_corporativa": "Deuda corporativa", "deuda_publica_segmento_publico": "Deuda pública · segmento público", "deuda_publica_segmento_privado": "Deuda pública · segmento privado"}
@@ -208,11 +209,20 @@ def analyze_market(listado, operaciones, *, fecha, segmento, diagnostico=None, n
     o["_bucket"] = o["Fecha de vencimiento"].map(lambda v: _bucket(v, day))
     lc, oc = l[l["_family"].eq("Contado")], o[o["_family"].eq("Contado")]
     totals_l, totals_o = _group(l,"_family"), _group(o,"_family")
+    funding = conciliar_financiacion(l, o, fecha=day.isoformat(), segmento=segmento)
     reconciliation = []
     for k in dict.fromkeys(["Contado", *totals_l, *totals_o]):
         a, b = totals_l.get(k,0), totals_o.get(k,0)
+        fg = funding.loc[funding["Tipo"].eq(k)]
+        if not fg.empty:
+            b = float(fg["Volumen_salida"].sum()) if fg["Estado"].eq("Cuadra").all() else None
         diff = b-a if a is not None and b is not None else None
         reconciliation.append((k,a,b,diff,"Cuadra" if diff is not None and abs(diff)<=1 else "No conciliado"))
+    for kind, g in funding.groupby("Tipo"):
+        if g["Estado"].eq("Cuadra").all():
+            warnings.append(f"{kind}: {int(g['Filas'].sum())} puntas BVC, {int(g['Operaciones'].sum())} pares conciliados; salida {_raw(g['Volumen_salida'].sum())}, regreso {_raw(g['Volumen_regreso'].sum())}. Se contabiliza solo la salida.")
+        else:
+            warnings.append(f"{kind}: no se pudo conciliar la salida de todas las referencias; se conservan las puntas originales, sin imputar tasas ni dividir volúmenes por dos.")
     if any(row[-1] != "Cuadra" for row in reconciliation):
         warnings.append("Diferencias entre listado y detalle: no se corrigen por factores ni se suman operaciones de financiación al contado.")
     if (l["_vol"].isna().any() or o["_vol"].isna().any()):
@@ -220,7 +230,7 @@ def analyze_market(listado, operaciones, *, fecha, segmento, diagnostico=None, n
     primary = lc[lc["_market"].eq("Primario")]
     result = {"date": day.isoformat(), "segment": segmento, "nemo":nemotecnico, "valid":valid, "state":state,
               "diagnostic":d, "listing":l, "ops":o, "cash_l":_total(lc), "cash_o":_total(oc),
-              "cash_count":len(oc), "reconciliation":reconciliation,"warnings":warnings,
+              "cash_count":len(oc), "reconciliation":reconciliation,"funding":funding,"warnings":warnings,
               "index":_group(lc,"_index"), "market":_group(lc,"_market"),
               "primary":_group(primary,"Emisor"), "issuer":_group(lc,"Emisor"),
               "unknown_market":int(oc["_market"].eq("No determinado").sum()),

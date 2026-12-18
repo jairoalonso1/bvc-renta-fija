@@ -140,3 +140,5 @@ conciliadas = conciliar_tasas_cdt(listado, operaciones)
 ```
 
 El listado y las operaciones deben corresponder a la misma sesión y segmento corporativo. La función no modifica los datos de entrada ni imputa tasas de financiación o TES. El informe diario aplica este control automáticamente. Véase [metodología](docs/reportes_mercado.md#conciliación-de-tasa-primaria-cdt).
+
+`conciliar_financiacion(listado, operaciones, fecha='2026-12-11', segmento='deuda_corporativa')` devuelve el resumen por emisión de simultáneas/TTV con puntas, volumen de salida, regreso y estado. El reporte usa solo la salida conciliada; nunca divide el volumen bruto entre dos.
