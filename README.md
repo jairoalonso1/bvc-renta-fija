@@ -142,3 +142,10 @@ conciliadas = conciliar_tasas_cdt(listado, operaciones)
 El listado y las operaciones deben corresponder a la misma sesión y segmento corporativo. La función no modifica los datos de entrada ni imputa tasas de financiación o TES. El informe diario aplica este control automáticamente. Véase [metodología](docs/reportes_mercado.md#conciliación-de-tasa-primaria-cdt).
 
 `conciliar_financiacion(listado, operaciones, fecha='2026-12-11', segmento='deuda_corporativa')` devuelve el resumen por emisión de simultáneas/TTV con puntas, volumen de salida, regreso y estado. El reporte usa solo la salida conciliada; nunca divide el volumen bruto entre dos.
+
+
+## Extracción eficiente (v0.4.0)
+
+- Las emisiones con cantidad y volumen explícitamente iguales a cero en todas sus filas del listado BVC se verifican sin consultar el detalle. Una cifra ausente, inválida o distinta de cero exige consulta individual. La cobertura se refiere al listado de la fecha/segmento y momento de consulta, no a una garantía de cierre oficial.
+- `emisiones_consultadas` incluye emisiones verificadas en el listado; `emisiones_red`, `emisiones_cache` y `emisiones_omitidas_cero` separan las modalidades. `identificadores_cero_verificado` conserva trazabilidad. No se inventan tasas ni puntas.
+- Caché histórica en memoria por cliente (sin reutilización de fecha actual ni simultáneas incompletas); `reuse_historical=False` fuerza consultas frescas al usar `cache_dir=None`. `funding_timeout=8000` limita la espera de tabla de financiación, configurable a 30000 si el sitio está lento.

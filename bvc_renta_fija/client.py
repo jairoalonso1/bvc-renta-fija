@@ -16,6 +16,7 @@ import re
 import unicodedata
 from time import monotonic
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 from urllib.parse import parse_qs, urlparse, urlencode
 from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
@@ -678,9 +679,30 @@ class BVCRentaFija:
         finally:
             page.close()
 
+    @staticmethod
+    def _emisiones_cero_verificado(listado: pd.DataFrame) -> set[str]:
+        """Identify only emissions with explicit zero quantity AND volume in every row."""
+        required = {"Identificador_emision", "Cantidad", "Volúmenes"}
+        if not required.issubset(listado.columns):
+            return set()
+
+        def explicit_zero(value):
+            if value is None or isinstance(value, bool):
+                return False
+            try:
+                number = Decimal(str(value).strip())
+                return number.is_finite() and number == 0
+            except (InvalidOperation, TypeError, ValueError):
+                return False
+
+        amounts = listado["Cantidad"].map(explicit_zero) & listado["Volúmenes"].map(explicit_zero)
+        return {str(ident) for ident, flags in amounts.groupby(listado["Identificador_emision"], sort=False)
+                if flags.all() and len(flags) > 0}
+
     def _get_identificadores_emision(self, fecha: FechaLike, segmento: Segmento) -> list[str]:
         """Return the source emission identifiers for the verified date and segment."""
-        _, identifiers = self._read_listing(segmento, _parse_fecha(fecha))
+        listado, identifiers = self._read_listing(segmento, _parse_fecha(fecha))
+        self._zero_activity_ids = self._emisiones_cero_verificado(listado)
         return identifiers
 
     def get_operaciones_dia(self, fecha: Optional[FechaLike] = None, segmento: Optional[Segmento] = "deuda_corporativa", max_titulos: Optional[int] = None, *, nemotecnico: Optional[str] = None) -> pd.DataFrame:
@@ -705,6 +727,8 @@ class BVCRentaFija:
             "fecha": target.isoformat(),
             "emisiones_cache": 0,
             "emisiones_red": 0,
+            "emisiones_omitidas_cero": 0,
+            "identificadores_cero_verificado": [],
             "segmento": seg,
             "emisiones_encontradas": 0,
             "emisiones_consultadas": 0,
@@ -716,6 +740,7 @@ class BVCRentaFija:
         }
         self.last_operations_diagnostics = diagnostics
 
+        self._zero_activity_ids = set()
         try:
             identifiers = self._get_identificadores_emision(target, seg)
             identifiers = list(dict.fromkeys(str(i).strip() for i in identifiers if str(i).strip()))
@@ -744,7 +769,14 @@ class BVCRentaFija:
         frames = []
         root = "https://www.bvc.com.co/renta-fija-deuda-corporativa"
         for identifier in identifiers:
+            # Coverage includes emissions verified directly in the exact-date listing.
+            # Actual detail requests are counted separately in emisiones_red.
             diagnostics["emisiones_consultadas"] += 1
+            if identifier in self._zero_activity_ids:
+                diagnostics["emisiones_omitidas_cero"] += 1
+                diagnostics["identificadores_cero_verificado"].append(identifier)
+                diagnostics["emisiones_sin_datos"] += 1
+                continue
             try:
                 slug_url = (
                     f"{root}/{identifier.lower()}?tab=operaciones"
@@ -794,6 +826,9 @@ class BVCRentaFija:
                     f"si hubo operaciones. Detalles: {examples}"
                 )
             diagnostics["estado"] = "limitado" if diagnostics["limitado"] else "sin_operaciones"
+            diagnostics["estado_financiacion"] = "sin_simultaneas"
+            diagnostics["filas_simultaneas"] = 0
+            diagnostics["filas_simultaneas_campos_verificados"] = 0
             return empty_result()
 
         result = pd.concat(frames, ignore_index=True)

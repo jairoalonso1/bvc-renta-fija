@@ -43,6 +43,8 @@ def main():
             assert d["emisiones_encontradas"] == d["emisiones_planificadas"] == d["emisiones_consultadas"], d
             assert not d["consultas_fallidas"] and not d["limitado"], d
             assert d["emisiones_con_datos"] + d["emisiones_sin_datos"] == d["emisiones_consultadas"], d
+            assert d["emisiones_red"] + d["emisiones_cache"] + d["emisiones_omitidas_cero"] == d["emisiones_consultadas"], d
+            assert set(d["identificadores_cero_verificado"]).issubset(client._emisiones_cero_verificado(listado)), d
             assert list(ops.columns) == OP_COLUMNS
             assert d["filas"] == len(ops)
             has_activity = any(pd.to_numeric(listado[col], errors="coerce").fillna(0).ne(0).any()
@@ -71,7 +73,8 @@ def main():
             counts = ops.groupby("Tipo_operacion", dropna=False).size().to_dict()
             evidence["operaciones_por_tipo"] = counts
             symbol = str(ops.iloc[0]["Nemotecnico"])
-            print("Validando consulta independiente de NEMO:", symbol, flush=True)
+            print("Validando consulta NEMO sin reutilizar caché:", symbol, flush=True)
+            client.reuse_historical = False
             subset = client.get_operaciones_nemotecnico(symbol, fecha, segmento=segmento)
             expected = ops.loc[ops["Nemotecnico"] == symbol]
             # Compare multisets of complete rows, preserving distinct trades even if equal.
