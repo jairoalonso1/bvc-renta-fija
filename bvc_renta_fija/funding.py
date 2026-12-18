@@ -94,14 +94,14 @@ def conciliar_financiacion(listado, operaciones, *, fecha, segmento):
         rows = l.loc[l["_kind"].notna()]
         for (kind, ref), g in rows.groupby(["_kind", "_ref"], sort=False):
             suffixes = g[ID].map(lambda x: re.fullmatch(r".+_S0E\d+[BS]_([A-Z0-9]+)", str(x), flags=re.I))
-            if not suffixes.map(lambda x: x is not None).all():
+            if not suffixes.notna().all():
                 continue
             l.loc[g.index, "_ref"] = suffixes.map(lambda x: ref + "|" + x.group(1).upper())
             mask = o["_kind"].eq(kind) & o["_ref"].eq(ref)
             o.loc[mask, "_ref"] = ref + "|" + o.loc[mask, "Rueda"].map(lambda v: str(v).upper())
     keys = set(zip(l["_kind"], l["_ref"])) | set(zip(o["_kind"], o["_ref"]))
     rows = []
-    for kind, ref in sorted((k, r) for k, r in keys if k is not None):
+    for kind, ref in sorted((k, r) for k, r in keys if pd.notna(k)):
         a = l.loc[l["_kind"].eq(kind) & l["_ref"].eq(ref)]
         b = o.loc[o["_kind"].eq(kind) & o["_ref"].eq(ref)]
         # Zero-volume placeholders in public lvl-2 carry no nominal.
