@@ -15,6 +15,7 @@ import unicodedata
 import pandas as pd
 
 from .market_template import TEMPLATE
+from .cdt_rates import conciliar_tasas_cdt
 from .tes_curves import SEGMENT as TES_SEGMENT, render_curves
 
 SEGMENTS = {"deuda_corporativa": "Deuda corporativa", "deuda_publica_segmento_publico": "Deuda pública · segmento público", "deuda_publica_segmento_privado": "Deuda pública · segmento privado"}
@@ -196,6 +197,13 @@ def analyze_market(listado, operaciones, *, fecha, segmento, diagnostico=None, n
     for col in META:
         o[col] = o[ID].map(lambda v: metadata.get(v, {}).get(col, ""))
     o["_market"] = [metadata.get(v, {}).get("_market", "No determinado") if k == "Contado" else "No aplica" for v,k in zip(o[ID],o["_family"])]
+    # Preserve raw BVC rate; reconcile only exact corporate CDT issues.
+    o = conciliar_tasas_cdt(l, o)
+    resolved = o["Mercado_conciliado"].ne("No determinado")
+    o.loc[resolved, "_market"] = o.loc[resolved, "Mercado_conciliado"]
+    inferred = int(o["Fuente_tasa"].eq("Facial (primario conciliado)").sum())
+    if inferred:
+        warnings.append(f"{inferred} tasas de CDT de primario se obtuvieron de la tasa facial tras conciliar cantidad y volumen por emisión y mercado; no son tasas publicadas de negociación.")
     o["_index"] = o["Indice"].map(_index)
     o["_bucket"] = o["Fecha de vencimiento"].map(lambda v: _bucket(v, day))
     lc, oc = l[l["_family"].eq("Contado")], o[o["_family"].eq("Contado")]
@@ -252,8 +260,8 @@ def _render(m, brand, unidad):
     detail=[]
     for _, row in o.iterrows():
         get=lambda col: _txt(row.get(col))
-        detail.append([get("Fecha"),get("Hora"),get("_family"),get("_market"),get("Nemotecnico"),get(ID),get("Emisor"),get("Fecha de vencimiento"),get("_index"),get("Periodicidad"),_rate(row.get("Tasa facial")),_rate(row.get("Tasa")),_rate(row.get("Precio")),_raw(row.get("Cantidad")),_raw(row.get(VOL)),get("Rueda"),get("Procedencia")])
-    details=_table(["Fecha","Hora","Tipo","Mercado","NEMO","Emisión exacta","Emisor","Vencimiento","Índice","Periodicidad","Tasa facial¹","Tasa BVC¹","Precio¹","Cantidad BVC","Volumen BVC","Rueda","Procedencia"],detail,table_id="trades",cls="trades",numeric_columns=(10,11,12,13,14))
+        detail.append([get("Fecha"),get("Hora"),get("_family"),get("_market"),get("Nemotecnico"),get(ID),get("Emisor"),get("Fecha de vencimiento"),get("_index"),get("Periodicidad"),_rate(row.get("Tasa facial")),_rate(row.get("Tasa")),_rate(row.get("Tasa_negociacion")),_rate(row.get("Precio")),_raw(row.get("Cantidad")),_raw(row.get(VOL)),get("Rueda"),get("Procedencia"),get("Fuente_tasa")])
+    details=_table(["Fecha","Hora","Tipo","Mercado","NEMO","Emisión exacta","Emisor","Vencimiento","Índice","Periodicidad","Tasa facial¹","Tasa BVC¹","Tasa conciliada¹","Precio¹","Cantidad BVC","Volumen BVC","Rueda","Procedencia","Fuente tasa"],detail,table_id="trades",cls="trades",numeric_columns=(10,11,12,13,14,15))
     types="".join(f'<option>{escape(k)}</option>' for k in sorted(set(o["_family"])))
     status="Cobertura técnica verificada" if m["valid"] else "BORRADOR · cobertura no verificada"
     notes=[f'{len(o)} filas de operaciones; {len(m["listing"])} filas de listado. {m["unknown_market"]} operaciones de contado sin clasificación primaria/secundaria inequívoca.', *m["warnings"]]
