@@ -14,6 +14,8 @@ import io
 import logging
 import re
 import unicodedata
+from time import monotonic
+from collections import OrderedDict
 from urllib.parse import parse_qs, urlparse, urlencode
 from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
@@ -103,9 +105,16 @@ def _daterange(inicio: date, fin: date):
 class BVCRentaFija:
     """Cliente de alto nivel para consultar renta fija BVC."""
 
-    def __init__(self, headless: bool = True, timeout: int = 30_000, cache_dir: Optional[str | Path] = None):
+    def __init__(self, headless: bool = True, timeout: int = 30_000, cache_dir: Optional[str | Path] = None, *, funding_timeout: int = 8000, reuse_historical: bool = True):
         self.headless = headless
         self.timeout = timeout
+        if not isinstance(funding_timeout, int) or isinstance(funding_timeout, bool) or funding_timeout <= 0:
+            raise ValueError("funding_timeout debe ser un entero positivo en milisegundos")
+        self.funding_timeout = min(timeout, funding_timeout)
+        self.reuse_historical = reuse_historical
+        # Per-client snapshots only; close() clears them. Set False for independent validation.
+        self._listing_snapshots = OrderedDict()
+        self._operation_snapshots = OrderedDict()
         self.cache_dir = Path(cache_dir) if cache_dir else None
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -145,6 +154,8 @@ class BVCRentaFija:
         )
 
     def close(self):
+        self._listing_snapshots.clear()
+        self._operation_snapshots.clear()
         if self._context:
             self._context.close()
             self._context = None
@@ -347,21 +358,38 @@ class BVCRentaFija:
     def _enriquecer_simultaneas(self, page, frame, target, symbol):
         if not frame["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN").any():
             return frame
+        started = monotonic()
+        stage = "fecha"
         try:
             self._seleccionar_fecha(page, target)
-            heading = page.locator('[id="accordion__heading-Simultánea"]')
-            heading.wait_for(state="visible", timeout=self.timeout)
-            if heading.get_attribute("aria-expanded") != "true":
-                heading.click()
-            table = page.locator("table").filter(has_text="Plazo en días").filter(has_text="Tasa de interés")
-            table.wait_for(state="visible", timeout=self.timeout)
+            deadline = monotonic() + self.funding_timeout / 1000
+            def remaining():
+                return max(1, int((deadline - monotonic()) * 1000))
+            stage = "tabla/encabezado"
+            table = page.locator("table:visible").filter(has_text="Plazo en días").filter(has_text="Tasa de interés")
+            # On some emissions the accordion label/ID differs in singular/plural.
+            # If the correct table is already visible we need no click.
+            heading = page.locator('[id^="accordion__heading-Simult"]:visible').or_(
+                page.get_by_text(re.compile(r"^Simultáneas?$", re.IGNORECASE))).first
+            if not table.is_visible():
+                heading.wait_for(state="visible", timeout=remaining())
+                if not table.is_visible() and heading.get_attribute("aria-expanded", timeout=remaining()) != "true":
+                    heading.click(timeout=remaining())
+            stage = "tabla"
+            table.wait_for(state="visible", timeout=remaining())
+            if table.count() != 1:
+                raise ValueError("Tabla de simultáneas no inequívoca")
+            stage = "conciliación"
             rows = table.locator("tr").evaluate_all(
                 "(rows) => rows.map(r => Array.from(r.querySelectorAll('th,td')).map(c => c.innerText.trim()))")
             return reconcile_visible_funding(frame, rows, fecha=target, symbol=symbol)
         except Exception as exc:
-            # Keep the verified API rows; do not invent missing funding fields.
-            logger.warning("Campos de simultáneas no conciliados para %s %s: %s", symbol, target, exc)
+            # Keep exact API amounts; never invent missing fields.
+            logger.warning("Campos de simultáneas no conciliados para %s %s etapa=%s: %s",
+                           symbol, target, stage, exc)
             return frame
+        finally:
+            logger.info("Enriquecimiento simultáneas %s: %.2fs", symbol, monotonic() - started)
 
     @staticmethod
     def _consulta_privada_frontend(url: str, target: date, symbol: str) -> str:
@@ -564,7 +592,29 @@ class BVCRentaFija:
         result.attrs["fuente"] = "BVC lvl-2"
         return result
 
+    def _historical_key(self, segmento, fecha):
+        return (segmento, fecha) if self.reuse_historical and fecha is not None and fecha < _hoy_bvc() else None
+
+    @staticmethod
+    def _remember(cache, key, value, capacity):
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > capacity:
+            cache.popitem(last=False)
+
     def _read_listing(self, segmento: Segmento, fecha: Optional[date]) -> tuple[pd.DataFrame, list[str]]:
+        key = self._historical_key(segmento, fecha)
+        if key is not None and key in self._listing_snapshots:
+            self._listing_snapshots.move_to_end(key)
+            listing, identifiers = self._listing_snapshots[key]
+            logger.info("Listado histórico reutilizado: %s %s", segmento, fecha)
+            return listing.copy(deep=True), list(identifiers)
+        listing, identifiers = self._read_listing_live(segmento, fecha)
+        if key is not None and not listing.empty:
+            self._remember(self._listing_snapshots, key, (listing.copy(deep=True), tuple(identifiers)), 16)
+        return listing, identifiers
+
+    def _read_listing_live(self, segmento: Segmento, fecha: Optional[date]) -> tuple[pd.DataFrame, list[str]]:
         """Use the complete verified JSON listing rather than the rendered table subset."""
         self._start()
         page = self._context.new_page()
@@ -650,8 +700,11 @@ class BVCRentaFija:
             raise ValueError("max_titulos debe ser entero positivo o None")
         if nemotecnico is not None and not nemotecnico.strip():
             raise ValueError("nemotecnico vacío")
+        started = monotonic()
         diagnostics = {
             "fecha": target.isoformat(),
+            "emisiones_cache": 0,
+            "emisiones_red": 0,
             "segmento": seg,
             "emisiones_encontradas": 0,
             "emisiones_consultadas": 0,
@@ -680,6 +733,7 @@ class BVCRentaFija:
         diagnostics["emisiones_planificadas"] = len(identifiers)
         diagnostics["limitado"] = len(identifiers) < diagnostics["emisiones_encontradas"]
         def empty_result():
+            diagnostics["segundos"] = round(monotonic() - started, 3)
             result = pd.DataFrame(columns=outcols)
             result.attrs["diagnostics"] = dict(diagnostics)
             return result
@@ -696,9 +750,22 @@ class BVCRentaFija:
                     f"{root}/{identifier.lower()}?tab=operaciones"
                     if seg == "deuda_corporativa" else None
                 )
-                df = self.get_operaciones_titulo(
-                    identifier, fecha=target, segmento=seg, slug_url=slug_url
-                )
+                historical = self._historical_key(seg, target)
+                cache_key = (*historical, identifier) if historical is not None else None
+                if cache_key is not None and cache_key in self._operation_snapshots:
+                    self._operation_snapshots.move_to_end(cache_key)
+                    df = self._operation_snapshots[cache_key].copy(deep=True)
+                    diagnostics["emisiones_cache"] += 1
+                else:
+                    diagnostics["emisiones_red"] += 1
+                    df = self.get_operaciones_titulo(
+                        identifier, fecha=target, segmento=seg, slug_url=slug_url
+                    )
+                    if cache_key is not None and not df.empty:
+                        sim = df.loc[df["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN")]
+                        essential = ["Hora", "Rueda", "Cantidad", "Volúmenes", "Procedencia"]
+                        if df[essential].notna().all().all() and sim[FUNDING_FIELDS].notna().all().all():
+                            self._remember(self._operation_snapshots, cache_key, df.copy(deep=True), 512)
                 if not df.empty:
                     frames.append(df)
                     diagnostics["emisiones_con_datos"] += 1
@@ -737,6 +804,9 @@ class BVCRentaFija:
         sim = result.loc[result["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN")]
         diagnostics["filas_simultaneas"] = len(sim)
         diagnostics["filas_simultaneas_campos_verificados"] = int(sim[FUNDING_FIELDS].notna().all(axis=1).sum())
+        diagnostics["estado_financiacion"] = ("sin_simultaneas" if sim.empty else
+            "verificada" if diagnostics["filas_simultaneas_campos_verificados"] == len(sim) else "incompleta")
+        diagnostics["segundos"] = round(monotonic() - started, 3)
         diagnostics["estado"] = "parcial" if diagnostics["consultas_fallidas"] else ("limitado" if diagnostics["limitado"] else "ok")
         result.attrs["diagnostics"] = dict(diagnostics)
         self.last_operations_diagnostics = diagnostics
