@@ -112,7 +112,17 @@ def conciliar_financiacion(listado, operaciones, *, fecha, segmento):
         pairs = _pairs(b) if len(b) else []
         method = None
         if ref and not a.empty and not b.empty and q is not None and v is not None and gross is not None and qty == 2*q and pairs:
-            method = _method(pairs, v)
+            if "Punta" in b and b["Punta"].notna().any():
+                # For new data prefer explicit BVC legs; mixed or conflicting
+                # labels fail closed rather than reverting to row order.
+                initial = b.loc[b["Punta"].eq("Salida")]
+                final = b.loc[b["Punta"].eq("Regreso")]
+                if (len(initial) == len(final) == len(pairs) and
+                        _total(initial["Volúmenes"]) == v and
+                        _total(initial["Cantidad"]) == _total(final["Cantidad"]) == q):
+                    method = "Puntas explícitas BVC"
+            else:
+                method = _method(pairs, v)
         if a.empty and b.empty:
             method = "Sin movimientos"
         valid = method is not None
@@ -120,3 +130,40 @@ def conciliar_financiacion(listado, operaciones, *, fecha, segmento):
                      v if valid else None, gross-v if valid else None, gross,
                      "Cuadra" if valid else "No conciliado", method or "Sin evidencia suficiente"])
     return pd.DataFrame(rows, columns=COLUMNS)
+
+
+
+def curva_simultaneas(operaciones, financiacion):
+    """Observed funding rates by exact term, weighted only by verified exits.
+
+    Suppress the curve if any simultaneous reference failed volume
+    reconciliation or any leg lacks a verified explicit side. Terms with
+    missing rates/terms are excluded, and coverage is returned separately.
+    """
+    columns = ["Plazo_dias", "Operaciones", "Volumen_salida", "Tasa_min", "Tasa_max", "Tasa_ponderada"]
+    empty = pd.DataFrame(columns=columns)
+    sim = operaciones.loc[operaciones["Tipo_operacion"].map(_kind).eq("Simultáneas")]
+    f = financiacion.loc[financiacion["Tipo"].eq("Simultáneas")]
+    if sim.empty or f.empty or not f["Estado"].eq("Cuadra").all():
+        return empty
+    if not {"Punta", "Tasa_interes", "Plazo_dias"}.issubset(sim.columns):
+        return empty
+    if not sim["Punta"].isin(["Salida","Regreso"]).all():
+        return empty
+    exits = sim.loc[sim["Punta"].eq("Salida")].copy()
+    if _total(exits["Volúmenes"]) != sum(f["Volumen_salida"], Decimal(0)):
+        return empty
+    exits["_rate"] = exits["Tasa_interes"].map(_decimal)
+    exits["_days"] = exits["Plazo_dias"].map(_decimal)
+    if exits["_rate"].isna().any() or exits["_days"].isna().any():
+        return empty
+    if any(day <= 0 or day != int(day) for day in exits["_days"]):
+        return empty
+    rows = []
+    for day, g in exits.groupby("_days", sort=True):
+        rates = list(g["_rate"])
+        volume = [_decimal(v) for v in g["Volúmenes"]]
+        total = sum(volume, Decimal(0))
+        weighted = sum((r*v for r,v in zip(rates,volume)), Decimal(0))/total
+        rows.append([int(day),len(g),total,min(rates),max(rates),weighted])
+    return pd.DataFrame(rows, columns=columns)
