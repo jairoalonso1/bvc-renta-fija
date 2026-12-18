@@ -43,3 +43,28 @@ def test_curve_respects_explicit_exit_and_weight():
     assert float(c.Tasa_ponderada)==pytest.approx((80*11+100*13)/180)
     o.loc[0,"Tasa_interes"]=None
     assert curva_simultaneas(o,f).empty
+
+
+def test_corporate_null_price_matches_visible_dash_without_imputing_price():
+    day = date(2026, 12, 17)
+    symbol = "CDTBGAS0V-2025011620320116Qr11.7244"
+    payload = {"data": {"tab": {"simultaneo": [
+        dict(time="09:01", board="STDP", price=None, quantity=1052500000,
+             volume=v, origin={"es": "Transaccional"}) for v in (1046317615, 1050178593)
+    ]}}}
+    frame = BVCRentaFija._normalizar_operaciones_api(payload, symbol, day, CORP)
+    rows = [HEADER,
+        ["09:01","Salida","2026-12-17","CDTBGAS0V","STDP","-","13","1,052,500,000.00","1,046,317,615.00","11","Transaccional"],
+        ["09:01","Regreso","2026-12-28","CDTBGAS0V","STDP","-","13","1,052,500,000.00","1,050,178,593.00","11","Transaccional"]]
+    out = reconcile_visible_funding(frame, rows, fecha=day, symbol=symbol)
+    assert list(out.Punta) == ["Salida", "Regreso"]
+    assert list(out.Tasa_interes) == [13, 13]
+    assert list(out.Plazo_dias) == [11, 11]
+    assert out.Precio.isna().all()
+    frame.loc[0, "Precio"] = 0
+    with pytest.raises(ValueError, match="no concilian"):
+        reconcile_visible_funding(frame, rows, fecha=day, symbol=symbol)
+    frame.loc[0, "Precio"] = None
+    frame.loc[0, "Cantidad"] = None
+    with pytest.raises(Exception):
+        reconcile_visible_funding(frame, rows, fecha=day, symbol=symbol)
