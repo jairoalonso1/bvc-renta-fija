@@ -51,6 +51,14 @@ def conciliar_tasas_cdt(listado: pd.DataFrame, operaciones: pd.DataFrame) -> pd.
     out["Tasa_negociacion"] = raw.copy()
     out["Fuente_tasa"] = ["BVC" if _decimal(v) is not None else "No publicada" for v in raw]
     out["Mercado_conciliado"] = "No determinado"
+    if {"Tipo_operacion", "Tasa_interes"}.issubset(out.columns):
+        mask = out["Tipo_operacion"].map(_key).str.startswith("SIMULTAN")
+        # Never interpret a facial rate or generic yield as financing.
+        out.loc[mask, "Tasa_negociacion"] = float("nan")
+        out.loc[mask, "Fuente_tasa"] = "No publicada"
+        direct = mask & out["Tasa_interes"].map(lambda v: _decimal(v) is not None)
+        out.loc[direct, "Tasa_negociacion"] = out.loc[direct, "Tasa_interes"].map(float)
+        out.loc[direct, "Fuente_tasa"] = "BVC (tasa de interés de simultánea)"
     required_l = {ID, "Fecha_consulta", "Tipo_negociacion", "Tasa facial", *AMOUNTS}
     required_o = {ID, "Fecha", "Segmento", "Tipo_operacion", "Nemotecnico", "Tasa", "Precio", *AMOUNTS}
     if not required_l.issubset(listado.columns) or not required_o.issubset(out.columns):
@@ -88,3 +96,4 @@ def conciliar_tasas_cdt(listado: pd.DataFrame, operaciones: pd.DataFrame) -> pd.
     out.index = operaciones.index
     out.attrs = dict(operaciones.attrs)
     return out
+

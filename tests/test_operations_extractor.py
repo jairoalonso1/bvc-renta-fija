@@ -129,7 +129,8 @@ def test_official_operations_api_empty_tab_returns_empty_schema():
     assert df.empty
     assert list(df.columns) == [
         "Hora", "Rueda", "Precio", "Tasa", "Cantidad", "Volúmenes", "Procedencia", "Tipo_operacion",
-        "Nemotecnico", "Fecha", "Segmento", "Fuente_datos", "Identificador_emision"
+        "Nemotecnico", "Fecha", "Segmento", "Fuente_datos", "Identificador_emision",
+        "Punta", "Fecha_cumplimiento", "Tasa_interes", "Plazo_dias"
     ]
 
 
@@ -156,3 +157,4 @@ def test_private_query_preserves_frontend_filters_and_exact_scope():
     params["filters[marketDataRfPub][segment]"] = "A2A"
     with pytest.raises(BVCOperationsExtractionError):
         BVCRentaFija._consulta_privada_frontend(url+urlencode(params), date(2026,10,26), "TFIT16300632")
+

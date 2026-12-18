@@ -16,7 +16,7 @@ import pandas as pd
 
 from .market_template import TEMPLATE
 from .cdt_rates import conciliar_tasas_cdt
-from .funding import conciliar_financiacion
+from .funding import conciliar_financiacion, curva_simultaneas
 from .tes_curves import SEGMENT as TES_SEGMENT, render_curves
 
 SEGMENTS = {"deuda_corporativa": "Deuda corporativa", "deuda_publica_segmento_publico": "Deuda pública · segmento público", "deuda_publica_segmento_privado": "Deuda pública · segmento privado"}
@@ -210,6 +210,10 @@ def analyze_market(listado, operaciones, *, fecha, segmento, diagnostico=None, n
     lc, oc = l[l["_family"].eq("Contado")], o[o["_family"].eq("Contado")]
     totals_l, totals_o = _group(l,"_family"), _group(o,"_family")
     funding = conciliar_financiacion(l, o, fecha=day.isoformat(), segmento=segmento)
+    curve = curva_simultaneas(o, funding)
+    simultaneous = o.loc[o["_family"].eq("Simultáneas")]
+    if not simultaneous.empty and curve.empty:
+        warnings.append("Simultáneas: no hay curva de financiación verificable; faltan campos publicados o conciliación de puntas.")
     reconciliation = []
     for k in dict.fromkeys(["Contado", *totals_l, *totals_o]):
         a, b = totals_l.get(k,0), totals_o.get(k,0)
@@ -230,7 +234,7 @@ def analyze_market(listado, operaciones, *, fecha, segmento, diagnostico=None, n
     primary = lc[lc["_market"].eq("Primario")]
     result = {"date": day.isoformat(), "segment": segmento, "nemo":nemotecnico, "valid":valid, "state":state,
               "diagnostic":d, "listing":l, "ops":o, "cash_l":_total(lc), "cash_o":_total(oc),
-              "cash_count":len(oc), "reconciliation":reconciliation,"funding":funding,"warnings":warnings,
+              "cash_count":len(oc), "reconciliation":reconciliation,"funding":funding,"funding_curve":curve,"warnings":warnings,
               "index":_group(lc,"_index"), "market":_group(lc,"_market"),
               "primary":_group(primary,"Emisor"), "issuer":_group(lc,"Emisor"),
               "unknown_market":int(oc["_market"].eq("No determinado").sum()),
@@ -267,11 +271,16 @@ def _render(m, brand, unidad):
     rec = _table(["Tipo", "Listado · MM", "Detalle · MM", "Diferencia · MM", "Estado"],[(k,_money(a),_money(b),_money(diff),s) for k,a,b,diff,s in m["reconciliation"]])
     bucket = _table(["Plazo remanente", "Primario", "Secundario", "No determinado"],[(k,*[_money(v.get(x,0)) for x in ("Primario","Secundario","No determinado")]) for k,v in m["bucket"].items()])
     index_matrix = _table(["Índice", "Primario", "Secundario", "No determinado"],[(k,*[_money(v.get(x,0)) for x in ("Primario","Secundario","No determinado")]) for k,v in m["index_market"].items()])
+    curve = m["funding_curve"]
+    funding_curve = _table(["Plazo (días)", "Operaciones", "Salida · MM", "Tasa mínima", "Tasa máxima", "Tasa ponderada"],
+        [(_raw(r.Plazo_dias), _raw(r.Operaciones), _money(float(r.Volumen_salida)), _rate(r.Tasa_min), _rate(r.Tasa_max), _rate(r.Tasa_ponderada)) for r in curve.itertuples()])
+    if curve.empty:
+        funding_curve = '<p class="note">Sin curva verificable: requiere puntas, tasas y plazos publicados y volúmenes conciliados.</p>'
     detail=[]
     for _, row in o.iterrows():
         get=lambda col: _txt(row.get(col))
-        detail.append([get("Fecha"),get("Hora"),get("_family"),get("_market"),get("Nemotecnico"),get(ID),get("Emisor"),get("Fecha de vencimiento"),get("_index"),get("Periodicidad"),_rate(row.get("Tasa facial")),_rate(row.get("Tasa")),_rate(row.get("Tasa_negociacion")),_rate(row.get("Precio")),_raw(row.get("Cantidad")),_raw(row.get(VOL)),get("Rueda"),get("Procedencia"),get("Fuente_tasa")])
-    details=_table(["Fecha","Hora","Tipo","Mercado","NEMO","Emisión exacta","Emisor","Vencimiento","Índice","Periodicidad","Tasa facial¹","Tasa BVC¹","Tasa conciliada¹","Precio¹","Cantidad BVC","Volumen BVC","Rueda","Procedencia","Fuente tasa"],detail,table_id="trades",cls="trades",numeric_columns=(10,11,12,13,14,15))
+        detail.append([get("Fecha"),get("Hora"),get("_family"),get("_market"),get("Nemotecnico"),get(ID),get("Emisor"),get("Fecha de vencimiento"),get("_index"),get("Periodicidad"),_rate(row.get("Tasa facial")),_rate(row.get("Tasa")),_rate(row.get("Tasa_negociacion")),_rate(row.get("Precio")),_raw(row.get("Cantidad")),_raw(row.get(VOL)),get("Rueda"),get("Procedencia"),get("Fuente_tasa"),get("Punta"),get("Fecha_cumplimiento"),_rate(row.get("Tasa_interes")),_raw(row.get("Plazo_dias"))])
+    details=_table(["Fecha","Hora","Tipo","Mercado","NEMO","Emisión exacta","Emisor","Vencimiento","Índice","Periodicidad","Tasa facial¹","Tasa BVC¹","Tasa conciliada¹","Precio¹","Cantidad BVC","Volumen BVC","Rueda","Procedencia","Fuente tasa","Punta","Fecha cumplimiento","Tasa interés financiación¹","Plazo días"],detail,table_id="trades",cls="trades",numeric_columns=(10,11,12,13,14,15,21,22))
     types="".join(f'<option>{escape(k)}</option>' for k in sorted(set(o["_family"])))
     status="Cobertura técnica verificada" if m["valid"] else "BORRADOR · cobertura no verificada"
     notes=[f'{len(o)} filas de operaciones; {len(m["listing"])} filas de listado. {m["unknown_market"]} operaciones de contado sin clasificación primaria/secundaria inequívoca.', *m["warnings"]]
@@ -279,7 +288,7 @@ def _render(m, brand, unidad):
     if brand == "Frontera Eficiente":
         raw = files("bvc_renta_fija").joinpath("assets/lockup_frontera_eficiente.png").read_bytes()
         brand_lockup = f'<img class="brand-logo" src="data:image/png;base64,{b64encode(raw).decode("ascii")}" alt="Frontera Eficiente — Inteligencia Financiera en Acción">'
-    replacements={"TES_CURVES":render_curves(m,unidad) if m["segment"] == TES_SEGMENT else "", "BRAND_LOCKUP":brand_lockup,"BRAND":escape(brand),"DATE":m["date"],"SEGMENT":escape(SEGMENTS[m["segment"]]),"SCOPE":escape(m["nemo"] or "Todas las emisiones"),"STATUS":status,"STATUS_CLASS":"good" if m["valid"] else "warn","UNIT":escape(unidad),"CARDS":cards,"RECON":rec,"INDEX":_bars(m["index"],unidad),"MARKET":_bars(m["market"],unidad),"ISSUER":_bars(m["issuer"],unidad,8),"PRIMARY":_bars(m["primary"],unidad,5),"BUCKET":bucket,"INDEX_MATRIX":index_matrix,"INTRADAY":_bars(m["intraday"],unidad,24,chronological=True),"SESSION":"Intradiario · sujeto a actualización" if m["date"]==_date(None).isoformat() else "Sesión histórica · no equivale a cierre oficial","NOTES":"".join(f"<li>{escape(x)}</li>" for x in notes),"DETAIL":details,"OPTIONS":types,"GENERATED":datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M COT"),"COUNT":_raw(len(o))}
+    replacements={"TES_CURVES":render_curves(m,unidad) if m["segment"] == TES_SEGMENT else "", "BRAND_LOCKUP":brand_lockup,"BRAND":escape(brand),"DATE":m["date"],"SEGMENT":escape(SEGMENTS[m["segment"]]),"SCOPE":escape(m["nemo"] or "Todas las emisiones"),"STATUS":status,"STATUS_CLASS":"good" if m["valid"] else "warn","UNIT":escape(unidad),"CARDS":cards,"RECON":rec,"FUNDING_CURVE":funding_curve,"INDEX":_bars(m["index"],unidad),"MARKET":_bars(m["market"],unidad),"ISSUER":_bars(m["issuer"],unidad,8),"PRIMARY":_bars(m["primary"],unidad,5),"BUCKET":bucket,"INDEX_MATRIX":index_matrix,"INTRADAY":_bars(m["intraday"],unidad,24,chronological=True),"SESSION":"Intradiario · sujeto a actualización" if m["date"]==_date(None).isoformat() else "Sesión histórica · no equivale a cierre oficial","NOTES":"".join(f"<li>{escape(x)}</li>" for x in notes),"DETAIL":details,"OPTIONS":types,"GENERATED":datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M COT"),"COUNT":_raw(len(o))}
     return re.sub(r"@@([A-Z_]+)@@",lambda x: replacements[x.group(1)],TEMPLATE)
 
 
@@ -313,3 +322,4 @@ def generar_reporte_cierres_tes(cliente, *, fecha=None, output_html=None,
         cliente, fecha=day, segmento=TES_SEGMENT, nemotecnico=nemotecnico,
         output_html=output_html or f"frontera_curvas_tes_{day.isoformat()}.html",
         permitir_parcial=permitir_parcial, unidad_volumen=unidad_volumen)
+
