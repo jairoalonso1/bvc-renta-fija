@@ -5,6 +5,8 @@ on:
       - 'bvc_renta_fija/funding_fields.py'
       - 'bvc_renta_fija/client.py'
       - '.github/workflows/bvc-funding-smoke.yml'
+      - 'tests/test_funding_fields.py'
+      - 'tests/test_performance_cache.py'
   workflow_dispatch:
 jobs:
   verified-public-sample:
@@ -32,3 +34,29 @@ jobs:
               ("11:09",12,10,7973120000),("12:08",12,4,13586264000),("12:41",12.25,3,55745340000)}
           print(sim.to_string(index=False))
           PY
+      - name: Corporate missing-price sample and timing
+        if: always()
+        run: |
+          python - <<'PY'
+          from time import monotonic
+          from bvc_renta_fija import BVCRentaFija
+          start=monotonic()
+          with BVCRentaFija(headless=True, timeout=30000, funding_timeout=8000, reuse_historical=False) as client:
+              rows=client.get_operaciones_titulo("CDTBGAS0V-2025011620320116Qr11.7244", "2026-12-17", "deuda_corporativa")
+          sim=rows[rows.Tipo_operacion.str.upper().str.startswith("SIMULTAN")]
+          assert len(sim)==2, sim.to_string()
+          assert sim.Precio.isna().all(), sim.to_string()
+          assert {(r.Punta, float(r.Tasa_interes), int(r.Plazo_dias), int(r.Volúmenes)) for _,r in sim.iterrows()} == {
+              ("Salida",13,11,1046317615), ("Regreso",13,11,1050178593)}
+          print(f"Corporate sample verified in {monotonic()-start:.2f}s")
+          PY
+  unit-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e . pytest
+      - run: python -m pytest -q
