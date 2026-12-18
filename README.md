@@ -128,3 +128,17 @@ with BVCRentaFija() as bvc:
 ~~~
 
 El mismo módulo expone calcular_curvas_tes(listado, operaciones, fecha=..., diagnostico=...) para obtener un DataFrame reutilizable con las tasas, plazos, volúmenes, número de operaciones y estado de calidad por emisión. La ausencia de fecha en la función de reporte usa el día actual de Bogotá.
+
+### Tasas de primario CDT conciliadas
+
+```python
+from bvc_renta_fija import conciliar_tasas_cdt
+
+conciliadas = conciliar_tasas_cdt(listado, operaciones)
+# Tasa: original BVC; Tasa_negociacion: publicada o facial conciliada
+# Fuente_tasa y Mercado_conciliado identifican el método aplicado.
+```
+
+El listado y las operaciones deben corresponder a la misma sesión y segmento corporativo. La función no modifica los datos de entrada ni imputa tasas de financiación o TES. El informe diario aplica este control automáticamente. Véase [metodología](docs/reportes_mercado.md#conciliación-de-tasa-primaria-cdt).
+
+`conciliar_financiacion(listado, operaciones, fecha='2026-12-11', segmento='deuda_corporativa')` devuelve el resumen por emisión de simultáneas/TTV con puntas, volumen de salida, regreso y estado. El reporte usa solo la salida conciliada; nunca divide el volumen bruto entre dos.

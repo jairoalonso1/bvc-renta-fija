@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from bvc_renta_fija.client import BVCRentaFija, OP_COLUMNS, SEGMENTO_LABELS
+from bvc_renta_fija import conciliar_tasas_cdt, conciliar_financiacion
 
 
 def main():
@@ -59,6 +60,14 @@ def main():
             assert ops["Identificador_emision"].notna().all()
             assert ops["Tipo_operacion"].notna().all()
             assert ops["Fuente_datos"].eq("BVC").all()
+            enriched = conciliar_tasas_cdt(listado, ops)
+            assert len(enriched) == len(ops)
+            pd.testing.assert_series_equal(enriched["Tasa"], ops["Tasa"])
+            enriched.to_csv(output / "operaciones_conciliadas.csv", index=False)
+            funding = conciliar_financiacion(listado, ops, fecha=fecha, segmento=segmento)
+            funding.to_csv(output / "reconciliacion_financiacion.csv", index=False)
+            evidence["fuentes_tasa"] = enriched["Fuente_tasa"].value_counts().to_dict()
+            evidence["conciliacion_financiacion"] = funding["Estado"].value_counts().to_dict()
             counts = ops.groupby("Tipo_operacion", dropna=False).size().to_dict()
             evidence["operaciones_por_tipo"] = counts
             symbol = str(ops.iloc[0]["Nemotecnico"])
