@@ -2,6 +2,7 @@
 from collections import defaultdict, Counter
 from datetime import date
 from decimal import Decimal
+import pandas as pd
 import unicodedata
 
 FIELDS = ["Punta", "Fecha_cumplimiento", "Tasa_interes", "Plazo_dias"]
@@ -22,10 +23,18 @@ def _number(value):
     return v
 
 
+def _price(value):
+    # Corporate funding: the official API returns null and the UI shows "-".
+    # Only this optional field may be absent; quantity and volume stay exact.
+    if pd.isna(value) or str(value).strip() in {"", "-"}:
+        return None
+    return _number(value)
+
+
 def _key(values):
     visit = list(values)
     return (str(visit[0]).strip(), str(visit[1]).strip().upper(),
-            *(_number(v) for v in visit[2:5]), _label(visit[5]))
+            _price(visit[2]), _number(visit[3]), _number(visit[4]), _label(visit[5]))
 
 
 def reconcile_visible_funding(frame, rows, *, fecha, symbol):
