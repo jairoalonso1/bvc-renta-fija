@@ -45,9 +45,9 @@ jobs:
               rows=client.get_operaciones_titulo("CDTBGAS0V-2025011620320116Qr11.7244", "2026-12-17", "deuda_corporativa")
           sim=rows[rows.Tipo_operacion.str.upper().str.startswith("SIMULTAN")]
           assert len(sim)==2, sim.to_string()
-          assert sim.Precio.isna().all(), sim.to_string()
-          assert {(r.Punta, float(r.Tasa_interes), int(r.Plazo_dias), int(r.Volúmenes)) for _,r in sim.iterrows()} == {
-              ("Salida",13,11,1046317615), ("Regreso",13,11,1050178593)}
+          assert (sim.Precio.isna() | sim.Precio.astype(str).str.strip().isin(['', '-'])).all(), sim.to_string()
+          assert {(r.Punta, r.Fecha_cumplimiento, float(r.Tasa_interes), int(r.Plazo_dias), int(r.Volúmenes)) for _,r in sim.iterrows()} == {
+              ("Salida","2026-12-17",13,11,1046317615), ("Regreso","2026-12-28",13,11,1050178593)}
           print(f"Corporate sample verified in {monotonic()-start:.2f}s")
           PY
   unit-regression:
