@@ -16,6 +16,7 @@ import re
 import unicodedata
 from time import monotonic
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 from urllib.parse import parse_qs, urlparse, urlencode
 from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
@@ -105,12 +106,13 @@ def _daterange(inicio: date, fin: date):
 class BVCRentaFija:
     """Cliente de alto nivel para consultar renta fija BVC."""
 
-    def __init__(self, headless: bool = True, timeout: int = 30_000, cache_dir: Optional[str | Path] = None, *, funding_timeout: int = 8000, reuse_historical: bool = True):
+    def __init__(self, headless: bool = True, timeout: int = 30_000, cache_dir: Optional[str | Path] = None, *, funding_timeout: Optional[int] = None, reuse_historical: bool = True):
         self.headless = headless
         self.timeout = timeout
-        if not isinstance(funding_timeout, int) or isinstance(funding_timeout, bool) or funding_timeout <= 0:
+        if funding_timeout is not None and (not isinstance(funding_timeout, int) or isinstance(funding_timeout, bool) or funding_timeout <= 0):
             raise ValueError("funding_timeout debe ser un entero positivo en milisegundos")
-        self.funding_timeout = min(timeout, funding_timeout)
+        self._funding_timeout_explicit = funding_timeout is not None
+        self.funding_timeout = min(timeout, funding_timeout if funding_timeout is not None else 8000)
         self.reuse_historical = reuse_historical
         # Per-client snapshots only; close() clears them. Set False for independent validation.
         self._listing_snapshots = OrderedDict()
@@ -355,6 +357,14 @@ class BVCRentaFija:
                 })
         return pd.DataFrame(normalized, columns=OP_COLUMNS)
 
+    def _funding_wait_budget(self, segmento):
+        # The live TES page sometimes needs more time to hydrate. The savings
+        # in corporate debt must not reduce coverage in this smaller segment.
+        if not self._funding_timeout_explicit and segmento in (
+                "deuda_publica_segmento_publico", "deuda_publica_segmento_privado"):
+            return min(self.timeout, 30000)
+        return self.funding_timeout
+
     def _enriquecer_simultaneas(self, page, frame, target, symbol):
         if not frame["Tipo_operacion"].astype(str).str.upper().str.startswith("SIMULTAN").any():
             return frame
@@ -362,7 +372,7 @@ class BVCRentaFija:
         stage = "fecha"
         try:
             self._seleccionar_fecha(page, target)
-            deadline = monotonic() + self.funding_timeout / 1000
+            deadline = monotonic() + self._funding_wait_budget(frame["Segmento"].iloc[0]) / 1000
             def remaining():
                 return max(1, int((deadline - monotonic()) * 1000))
             stage = "tabla/encabezado"
@@ -678,9 +688,30 @@ class BVCRentaFija:
         finally:
             page.close()
 
+    @staticmethod
+    def _emisiones_cero_verificado(listado: pd.DataFrame) -> set[str]:
+        """Identify only emissions with explicit zero quantity AND volume in every row."""
+        required = {"Identificador_emision", "Cantidad", "Volúmenes"}
+        if not required.issubset(listado.columns):
+            return set()
+
+        def explicit_zero(value):
+            if value is None or isinstance(value, bool):
+                return False
+            try:
+                number = Decimal(str(value).strip())
+                return number.is_finite() and number == 0
+            except (InvalidOperation, TypeError, ValueError):
+                return False
+
+        amounts = listado["Cantidad"].map(explicit_zero) & listado["Volúmenes"].map(explicit_zero)
+        return {str(ident) for ident, flags in amounts.groupby(listado["Identificador_emision"], sort=False)
+                if flags.all() and len(flags) > 0}
+
     def _get_identificadores_emision(self, fecha: FechaLike, segmento: Segmento) -> list[str]:
         """Return the source emission identifiers for the verified date and segment."""
-        _, identifiers = self._read_listing(segmento, _parse_fecha(fecha))
+        listado, identifiers = self._read_listing(segmento, _parse_fecha(fecha))
+        self._zero_activity_ids = self._emisiones_cero_verificado(listado)
         return identifiers
 
     def get_operaciones_dia(self, fecha: Optional[FechaLike] = None, segmento: Optional[Segmento] = "deuda_corporativa", max_titulos: Optional[int] = None, *, nemotecnico: Optional[str] = None) -> pd.DataFrame:
@@ -705,6 +736,8 @@ class BVCRentaFija:
             "fecha": target.isoformat(),
             "emisiones_cache": 0,
             "emisiones_red": 0,
+            "emisiones_omitidas_cero": 0,
+            "identificadores_cero_verificado": [],
             "segmento": seg,
             "emisiones_encontradas": 0,
             "emisiones_consultadas": 0,
@@ -716,6 +749,7 @@ class BVCRentaFija:
         }
         self.last_operations_diagnostics = diagnostics
 
+        self._zero_activity_ids = set()
         try:
             identifiers = self._get_identificadores_emision(target, seg)
             identifiers = list(dict.fromkeys(str(i).strip() for i in identifiers if str(i).strip()))
@@ -744,7 +778,14 @@ class BVCRentaFija:
         frames = []
         root = "https://www.bvc.com.co/renta-fija-deuda-corporativa"
         for identifier in identifiers:
+            # Coverage includes emissions verified directly in the exact-date listing.
+            # Actual detail requests are counted separately in emisiones_red.
             diagnostics["emisiones_consultadas"] += 1
+            if identifier in self._zero_activity_ids:
+                diagnostics["emisiones_omitidas_cero"] += 1
+                diagnostics["identificadores_cero_verificado"].append(identifier)
+                diagnostics["emisiones_sin_datos"] += 1
+                continue
             try:
                 slug_url = (
                     f"{root}/{identifier.lower()}?tab=operaciones"
@@ -794,6 +835,9 @@ class BVCRentaFija:
                     f"si hubo operaciones. Detalles: {examples}"
                 )
             diagnostics["estado"] = "limitado" if diagnostics["limitado"] else "sin_operaciones"
+            diagnostics["estado_financiacion"] = "sin_simultaneas"
+            diagnostics["filas_simultaneas"] = 0
+            diagnostics["filas_simultaneas_campos_verificados"] = 0
             return empty_result()
 
         result = pd.concat(frames, ignore_index=True)

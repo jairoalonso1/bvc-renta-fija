@@ -7,6 +7,8 @@ on:
       - '.github/workflows/bvc-funding-smoke.yml'
       - 'tests/test_funding_fields.py'
       - 'tests/test_performance_cache.py'
+      - 'tests/test_zero_activity.py'
+      - 'bvc_renta_fija/market_reports.py'
   workflow_dispatch:
 jobs:
   verified-public-sample:
@@ -49,6 +51,18 @@ jobs:
           assert {(r.Punta, r.Fecha_cumplimiento, float(r.Tasa_interes), int(r.Plazo_dias), int(r.Volúmenes)) for _,r in sim.iterrows()} == {
               ("Salida","2026-12-17",13,11,1046317615), ("Regreso","2026-12-28",13,11,1050178593)}
           print(f"Corporate sample verified in {monotonic()-start:.2f}s")
+          PY
+      - name: D2D zero-activity acceptance on 2026-12-17
+        if: always()
+        run: |
+          python - <<'PY'
+          from bvc_renta_fija import BVCRentaFija
+          with BVCRentaFija(headless=True, cache_dir=None) as client:
+              rows=client.get_operaciones_dia("2026-12-17", "deuda_publica_segmento_privado")
+              d=rows.attrs["diagnostics"]
+              assert d["emisiones_encontradas"] == d["emisiones_omitidas_cero"] == 39, d
+              assert rows.empty and d["emisiones_red"] == 0 and d["estado"] == "sin_operaciones", d
+              print(d)
           PY
   unit-regression:
     runs-on: ubuntu-latest

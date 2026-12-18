@@ -173,6 +173,16 @@ def analyze_market(listado, operaciones, *, fecha, segmento, diagnostico=None, n
              and (state == "ok" if len(o) else state in {"sin_operaciones", "sin_emisiones"}))
     if not valid and not permitir_parcial:
         raise ValueError("Cobertura no verificada; usar permitir_parcial=True solo para un borrador")
+    # Listing-only verification is valid only when every omitted identifier is
+    # explicitly zero in both amount fields; never trust diagnostics alone.
+    omitted = d.get("identificadores_cero_verificado", [])
+    if omitted or d.get("emisiones_omitidas_cero", 0):
+        from .client import BVCRentaFija
+        zeros = BVCRentaFija._emisiones_cero_verificado(l)
+        valid = (valid and len(set(omitted)) == d.get("emisiones_omitidas_cero")
+                 and set(omitted).issubset(zeros) and not set(omitted).intersection(o[ID]))
+        if not valid and not permitir_parcial:
+            raise ValueError("Cobertura de emisiones sin negociación no verificada")
     for col in META:
         if col not in l:
             l[col] = ""
@@ -182,6 +192,8 @@ def analyze_market(listado, operaciones, *, fecha, segmento, diagnostico=None, n
     l["_bucket"] = l["Fecha de vencimiento"].map(lambda v: _bucket(v, day))
     o["_family"] = o["Tipo_operacion"].map(_family)
     warnings = []
+    if omitted:
+        warnings.append(f"{len(omitted)} emisiones se verificaron sin negociación mediante cantidad y volumen explícitamente cero en el listado BVC; no se consultó su detalle lvl-3.")
     if segmento != "deuda_corporativa":
         warnings.append("Confirme la homogeneidad de la unidad de volumen en deuda pública, especialmente UVR y bonos externos; no se agregan cantidades nominales.")
     metadata = {}
@@ -267,7 +279,7 @@ def _render(m, brand, unidad):
     o = m["ops"]
     def card(label,value,sub):
         return f'<div class="kpi"><div class="eyebrow">{escape(label)}</div><strong>{escape(value)}</strong><small>{escape(sub)}</small></div>'
-    cards = "".join([card("Contado · listado",_money(m["cash_l"]),f"Millones · {unidad}"),card("Contado · detalle",_money(m["cash_o"]),f"Millones · {unidad}"),card("Operaciones de contado",f'{m["cash_count"]:,}'.replace(",","."),"Filas lvl-3"),card("Emisiones consultadas",f'{m["diagnostic"].get("emisiones_consultadas","—")} / {m["diagnostic"].get("emisiones_encontradas","—")}',"Cobertura técnica")])
+    cards = "".join([card("Contado · listado",_money(m["cash_l"]),f"Millones · {unidad}"),card("Contado · detalle",_money(m["cash_o"]),f"Millones · {unidad}"),card("Operaciones de contado",f'{m["cash_count"]:,}'.replace(",","."),"Filas lvl-3"),card("Emisiones verificadas",f'{m["diagnostic"].get("emisiones_consultadas","—")} / {m["diagnostic"].get("emisiones_encontradas","—")}',"Cobertura técnica")])
     rec = _table(["Tipo", "Listado · MM", "Detalle · MM", "Diferencia · MM", "Estado"],[(k,_money(a),_money(b),_money(diff),s) for k,a,b,diff,s in m["reconciliation"]])
     bucket = _table(["Plazo remanente", "Primario", "Secundario", "No determinado"],[(k,*[_money(v.get(x,0)) for x in ("Primario","Secundario","No determinado")]) for k,v in m["bucket"].items()])
     index_matrix = _table(["Índice", "Primario", "Secundario", "No determinado"],[(k,*[_money(v.get(x,0)) for x in ("Primario","Secundario","No determinado")]) for k,v in m["index_market"].items()])
