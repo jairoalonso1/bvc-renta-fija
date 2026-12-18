@@ -1,0 +1,34 @@
+name: BVC funding field acceptance
+on:
+  pull_request:
+    paths:
+      - 'bvc_renta_fija/funding_fields.py'
+      - 'bvc_renta_fija/client.py'
+      - '.github/workflows/bvc-funding-smoke.yml'
+  workflow_dispatch:
+jobs:
+  verified-public-sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e .
+      - run: python -m playwright install --with-deps chromium
+      - name: Match historical BVC visible fields
+        run: |
+          python - <<'PY'
+          from bvc_renta_fija import BVCRentaFija
+          with BVCRentaFija(headless=True,timeout=30000,cache_dir=None) as client:
+              rows = client.get_operaciones_titulo("TFIT16300632", "2026-12-11", "deuda_publica_segmento_publico")
+          sim = rows[rows.Tipo_operacion.str.upper().str.startswith("SIMULTAN")]
+          assert not sim.empty, "No simultaneous rows"
+          assert sim[["Punta","Fecha_cumplimiento","Tasa_interes","Plazo_dias"]].notna().all().all(), sim.to_string()
+          assert set(sim.Punta) == {"Salida","Regreso"}
+          exits = sim[sim.Punta.eq("Salida")]
+          assert {(r.Hora,float(r.Tasa_interes),int(r.Plazo_dias),int(r.Volúmenes)) for _,r in exits.iterrows()} == {
+              ("11:09",12,10,7973120000),("12:08",12,4,13586264000),("12:41",12.25,3,55745340000)}
+          print(sim.to_string(index=False))
+          PY
