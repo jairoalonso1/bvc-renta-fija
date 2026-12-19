@@ -68,3 +68,41 @@ def test_corporate_null_price_matches_visible_dash_without_imputing_price():
     frame.loc[0, "Cantidad"] = None
     with pytest.raises(Exception):
         reconcile_visible_funding(frame, rows, fecha=day, symbol=symbol)
+
+
+@pytest.mark.parametrize("settlements", [
+    ("Dec 18, 2026 12:00:00 AM", "Dec 21, 2026 12:00:00 AM"),
+    ("2026-12-18", "Dec 21, 2026 12:00:00 PM"),
+])
+def test_friday_funding_accepts_bvc_english_and_iso_dates(settlements):
+    rows = [HEADER, ROWS[1].copy(), ROWS[2].copy()]
+    for row, value in zip(rows[1:], settlements):
+        row[2] = value
+    frame = sample()
+    frame["Fecha"] = "2026-12-18"
+    out = reconcile_visible_funding(frame, rows, fecha=date(2026, 12, 18), symbol="TFIT16300632")
+    assert list(out.Fecha_cumplimiento) == ["2026-12-21", "2026-12-18"]
+    assert list(out.Punta) == ["Regreso", "Salida"]
+    assert list(out.Tasa_interes) == [12, 12]
+    assert list(out.Plazo_dias) == [10, 10]
+    pd.testing.assert_series_equal(out["Volúmenes"], frame["Volúmenes"])
+
+
+@pytest.mark.parametrize("bad_date", [
+    "Feb 30, 2027 12:00:00 AM",
+    "Dec 18, 2026 00:00:00 AM",
+    "18/12/2026",
+    "Dec 18, 2026 12:00:00 AM extra",
+])
+def test_invalid_funding_dates_do_not_enrich(bad_date):
+    rows = [HEADER, ROWS[1].copy(), ROWS[2]]
+    rows[1][2] = bad_date
+    with pytest.raises(ValueError, match="Fecha de cumplimiento BVC inválida"):
+        reconcile_visible_funding(sample(), rows, fecha=date(2026, 12, 11), symbol="TFIT16300632")
+
+
+def test_valid_english_funding_date_before_trade_is_rejected():
+    rows = [HEADER, ROWS[1].copy(), ROWS[2]]
+    rows[1][2] = "Dec 10, 2026 12:00:00 AM"
+    with pytest.raises(ValueError, match="anterior a la jornada"):
+        reconcile_visible_funding(sample(), rows, fecha=date(2026, 12, 11), symbol="TFIT16300632")
