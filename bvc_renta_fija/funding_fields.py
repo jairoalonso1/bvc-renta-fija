@@ -2,12 +2,41 @@
 from collections import defaultdict, Counter
 from datetime import date
 from decimal import Decimal
-import pandas as pd
+import re
 import unicodedata
+
+import pandas as pd
 
 FIELDS = ["Punta", "Fecha_cumplimiento", "Tasa_interes", "Plazo_dias"]
 HEADERS = ["hora", "punta", "fecha de cumplimiento", "nemotecnico", "rueda",
            "precio", "tasa de interes", "cantidad", "volumenes", "plazo en dias", "procedencia"]
+
+
+_MONTHS_EN = {name: month for month, name in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1
+)}
+_SETTLEMENT_EN = re.compile(
+    r"(?P<month>[A-Za-z]{3}) (?P<day>[0-9]{1,2}), (?P<year>[0-9]{4}) "
+    r"(?:0?[1-9]|1[0-2]):[0-5][0-9]:[0-5][0-9] (?:AM|PM)"
+)
+
+
+def _settlement_date(value: str) -> date:
+    """Accept the existing ISO dates and BVC's visible English timestamps."""
+    value = value.strip()
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        pass
+    match = _SETTLEMENT_EN.fullmatch(value)
+    if match is not None:
+        month = _MONTHS_EN.get(match["month"])
+        if month is not None:
+            try:
+                return date(int(match["year"]), month, int(match["day"]))
+            except ValueError as exc:
+                raise ValueError("Fecha de cumplimiento BVC inválida") from exc
+    raise ValueError("Fecha de cumplimiento BVC inválida")
 
 
 def _label(value):
@@ -62,7 +91,7 @@ def reconcile_visible_funding(frame, rows, *, fecha, symbol):
         h, side, settlement, nemo, board, price, rate, qty, volume, term, origin = row
         if nemo.strip().upper() != symbol.split("-", 1)[0].upper():
             raise ValueError("Nemotécnico BVC diferente")
-        day = date.fromisoformat(settlement.strip())
+        day = _settlement_date(settlement)
         rate, term = _number(rate), _number(term)
         side = side.strip().title()
         if side not in {"Salida", "Regreso"} or term <= 0 or term != int(term):
